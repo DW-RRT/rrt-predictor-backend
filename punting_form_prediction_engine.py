@@ -2,6 +2,7 @@ from typing import Any, Dict, List, Optional
 import time
 
 from database import fetch_all, fetch_one
+from rrt_new_factors import load_historical_factor_profiles
 from profile_cache_engine import cache_profiles_from_form_data, enrich_form_data_with_cached_profiles, refresh_strike_rates
 
 from punting_form_client import (
@@ -19,8 +20,8 @@ from punting_form_client import (
 )
 
 
-MODEL_VERSION = "2.22.0"
-PREDICTION_TYPE = "RRT Predictor v2.22.0 - Top 5 Display + Autonomous Control + Trifecta Intelligence"
+MODEL_VERSION = "2.23.0"
+PREDICTION_TYPE = "RRT Predictor v2.23.0 - Top 5 Display + Autonomous Control + Trifecta Intelligence"
 
 SCORING_WEIGHTS = {
     "recent_form_last10": 0.14,
@@ -36,9 +37,12 @@ SCORING_WEIGHTS = {
     "weight_carried": 0.02,
     "market_price": 0.14,
     "speed_rating": 0.10,
+    "class_change": 0.0,
+    "form_trend": 0.0,
+    "spell_prep": 0.0,
 }
 
-_WEIGHT_CACHE = {"loaded_at": 0.0, "weights": None, "weight_set_version": "2.20.0"}
+_WEIGHT_CACHE = {"loaded_at": 0.0, "weights": None, "weight_set_version": "2.23.0"}
 
 def refresh_active_scoring_weights(force: bool = False) -> Dict[str, float]:
     """Load the active production weight set from PostgreSQL with a short cache."""
@@ -60,6 +64,7 @@ def refresh_active_scoring_weights(force: bool = False) -> Dict[str, float]:
             "track_condition":"track_condition_record", "trainer":"trainer_a2e", "jockey":"jockey_a2e",
             "trainer_jockey":"trainer_jockey_a2e_combo", "barrier":"barrier",
             "weight":"weight_carried", "market":"market_price", "speed":"speed_rating",
+            "class_change":"class_change", "form_trend":"form_trend", "spell_prep":"spell_prep",
         }
         total = sum(float(raw.get(k) or 0) for k in mapping)
         if total > 0:
@@ -512,6 +517,9 @@ def build_weighted_breakdown(score_breakdown: Dict[str, Any]) -> Dict[str, float
         "weight": safe_float(score_breakdown.get("weight")) * SCORING_WEIGHTS["weight_carried"],
         "market_price": safe_float(score_breakdown.get("market_price")) * SCORING_WEIGHTS["market_price"],
         "speed_rating": safe_float(score_breakdown.get("speed_rating")) * SCORING_WEIGHTS["speed_rating"],
+        "class_change": safe_float(score_breakdown.get("class_change"),50) * SCORING_WEIGHTS["class_change"],
+        "form_trend": safe_float(score_breakdown.get("form_trend"),50) * SCORING_WEIGHTS["form_trend"],
+        "spell_prep": safe_float(score_breakdown.get("spell_prep"),50) * SCORING_WEIGHTS["spell_prep"],
     }
 
     return {
@@ -604,8 +612,16 @@ def score_runner(
         )
     speed_score = safe_float(speed_profile.get("score"), 50.0)
 
+    new_factors = runner.get("_rrt_new_factors") or {}
+    class_change_score = safe_float(new_factors.get("class_change_score"), 50.0)
+    form_trend_score = safe_float(new_factors.get("form_trend_score"), 50.0)
+    spell_prep_score = safe_float(new_factors.get("spell_prep_score"), 50.0)
+
     final_score = (
-        last10_score * SCORING_WEIGHTS["recent_form_last10"]
+        class_change_score * SCORING_WEIGHTS["class_change"]
+        + form_trend_score * SCORING_WEIGHTS["form_trend"]
+        + spell_prep_score * SCORING_WEIGHTS["spell_prep"]
+        + last10_score * SCORING_WEIGHTS["recent_form_last10"]
         + win_place_score * SCORING_WEIGHTS["win_place"]
         + track_score * SCORING_WEIGHTS["track_record"]
         + distance_score * SCORING_WEIGHTS["distance_record"]
@@ -650,6 +666,9 @@ def score_runner(
         "weight": round(weight_score, 1),
         "market_price": round(market_score, 1),
         "speed_rating": round(speed_score, 1),
+        "class_change": round(class_change_score, 1),
+        "form_trend": round(form_trend_score, 1),
+        "spell_prep": round(spell_prep_score, 1),
     }
 
     weighted_breakdown = build_weighted_breakdown(score_breakdown)
@@ -673,6 +692,7 @@ def score_runner(
         "score_breakdown": score_breakdown,
         "weighted_breakdown": weighted_breakdown,
         "speed_profile": speed_profile,
+        "new_factor_metadata": new_factors,
         "historical_horse_profile": runner.get("historical_horse_profile"),
         "historical_trainer_profile": runner.get("historical_trainer_profile"),
         "historical_jockey_profile": runner.get("historical_jockey_profile"),
@@ -1599,6 +1619,7 @@ def predict_from_form_data(
 
     stage_started = time.perf_counter()
     speed_profiles = load_meeting_speed_profiles(eligible_races, meeting_date_for_speed)
+    new_factor_profiles = load_historical_factor_profiles(eligible_races, meeting_date_for_speed)
     speed_lookup_seconds = time.perf_counter() - stage_started
 
     for race in eligible_races:
@@ -1606,6 +1627,7 @@ def predict_from_form_data(
             rid = safe_int(runner.get("runner_id"), 0)
             name_key = normalise_text(runner.get("horse_name") or runner.get("runner"))
             identity_key = f"ID:{rid}" if rid > 0 else f"NAME:{name_key}"
+            runner["_rrt_new_factors"] = new_factor_profiles.get(identity_key) or {}
             runner["_speed_profile"] = speed_profiles.get(identity_key) or _neutral_speed_profile(
                 "neutral_no_prior_history", normalise_date(meeting_date_for_speed)
             )
@@ -1640,7 +1662,7 @@ def predict_from_form_data(
         "active_weight_set_version": get_active_weight_set_version(),
             "pf_ai_strategy": PF_AI_STRATEGY,
             "factor_capture": {
-                "version": "2.22.0",
+                "version": "2.23.0",
                 "capture_scope": "native_full_field",
                 "status": "not_available",
                 "runner_count": 0,
@@ -1746,7 +1768,7 @@ def predict_from_form_data(
             ),
         },
         "factor_capture": {
-            "version": "2.22.0",
+            "version": "2.23.0",
             "capture_scope": "native_full_field",
             "status": "captured",
             "runner_count": len(all_ranked),

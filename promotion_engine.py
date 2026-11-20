@@ -13,8 +13,8 @@ from replay_engine import run_historical_replay
 from selection_intelligence import run_selection_intelligence_analysis
 from simulator_engine import run_weight_simulation
 
-PROMOTION_VERSION = "2.22.2"
-MODEL_VERSION = "2.22.2"
+PROMOTION_VERSION = "2.23.0"
+MODEL_VERSION = "2.23.0"
 
 PROMOTION_MODE = os.getenv("RRT_PROMOTION_MODE", "shadow").strip().lower()
 if PROMOTION_MODE not in {"off", "shadow", "live"}:
@@ -100,13 +100,13 @@ def _candidate_weights(
     active_weights: Dict[str, Any],
     factor_report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, float]:
-    candidate = dict(active_weights)
+    candidate = {key: float(active_weights.get(key, 0.0)) for key in ("last10", "win_place", "track_record", "distance_record", "track_distance", "track_condition", "trainer", "jockey", "trainer_jockey", "barrier", "weight", "market", "speed", "class_change", "form_trend", "spell_prep")}
     for recommendation in weight_report.get("recommendations") or []:
         factor = str(recommendation.get("factor") or "").strip()
         if factor and recommendation.get("recommended_weight") is not None:
             candidate[factor] = _float(recommendation.get("recommended_weight"), _float(candidate.get(factor)))
 
-    # v2.22.2: Speed is an active production factor and is eligible for the same
+    # v2.23.0: Speed is an active production factor and is eligible for the same
     # evidence-based adaptive thresholds as the other factors. This closes the
     # legacy hold-at-10 path without bypassing Simulator/Replay/promotion gates.
     speed_row = next(
@@ -264,7 +264,7 @@ def _promote(
     candidate_weights: Dict[str, float],
     gate: Dict[str, Any],
 ) -> Dict[str, Any]:
-    new_weight_set = f"2.22.2-auto-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+    new_weight_set = f"2.23.0-auto-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
     execute_sql("UPDATE rrt_model_weight_sets SET status='Archive' WHERE status='Rollback';")
     execute_sql("UPDATE rrt_model_weight_sets SET status='Rollback' WHERE status='Active';")
     execute_sql(
@@ -272,7 +272,7 @@ def _promote(
         INSERT INTO rrt_model_weight_sets(
             model_version, status, weights_json, source, notes, activated_at,
             promoted_by_cycle_id, promotion_evidence_json, automatic_promotion
-        ) VALUES(%s,'Active',%s::jsonb,'v2.22.2 Promotion Controller',%s,NOW(),%s,%s::jsonb,TRUE);
+        ) VALUES(%s,'Active',%s::jsonb,'v2.23.0 Promotion Controller',%s,NOW(),%s,%s::jsonb,TRUE);
         """,
         (
             new_weight_set,
@@ -296,7 +296,7 @@ def _promote(
 
 def run_promotion_cycle(
     cycle_id: Optional[str] = None,
-    candidate_name: str = "v2.22.2 autonomous promotion candidate",
+    candidate_name: str = "v2.23.0 autonomous promotion candidate",
     save_result: bool = True,
 ) -> Dict[str, Any]:
     try:
@@ -315,9 +315,9 @@ def run_promotion_cycle(
         simulation = run_weight_simulation(
             test_weights=candidate_weights,
             simulation_name=candidate_name,
-            notes="v2.22.2 exact adaptive candidate evaluated by the promotion controller.",
+            notes="v2.23.0 exact adaptive candidate evaluated by the promotion controller.",
             save_result=True,
-            simulation_group="v2.22.2 promotion-controller",
+            simulation_group="v2.23.0 promotion-controller",
         )
         replay = run_historical_replay(
             replay_name=candidate_name,
@@ -327,6 +327,18 @@ def run_promotion_cycle(
             include_selections=False,
         )
         gate = _gate(dataset, simulation, replay)
+        # New-factor readiness: cannot promote from an old 13-factor historical sample.
+        try:
+            readiness = fetch_one("""SELECT COUNT(*) FILTER (WHERE actual_position IS NOT NULL AND class_change_score IS NOT NULL AND form_trend_score IS NOT NULL AND spell_prep_score IS NOT NULL AND model_version LIKE '2.23.0%%') AS scored_completed_rows FROM rrt_runner_factor_snapshots""") or {}
+            new_factor_ready = _int(readiness.get("scored_completed_rows")) >= MIN_COMPLETED_RUNNERS
+        except Exception:
+            new_factor_ready = False
+        gate["checks"]["sixteen_factor_completed_runner_readiness"] = new_factor_ready
+        gate["passed"] = bool(gate["passed"] and new_factor_ready)
+        if not gate["passed"]:
+            gate["live_promotion_authorised"] = False
+            gate["decision"] = "Controller-Off" if PROMOTION_MODE == "off" else "Rejected"
+
 
         _save_candidate(candidate_id, cycle_id, active, candidate_weights, simulation, replay, gate)
 

@@ -2,8 +2,8 @@ from typing import Any, Dict, List
 
 from database import fetch_all, fetch_one
 
-ANALYSIS_VERSION = "2.22.1"
-MODEL_VERSION = "2.22.1"
+ANALYSIS_VERSION = "2.23.0"
+MODEL_VERSION = "2.23.0"
 
 FACTOR_COLUMNS = [
     {"key": "last10", "label": "Last 10 Form", "score_column": "last10_score", "weighted_column": "weighted_last10"},
@@ -19,6 +19,9 @@ FACTOR_COLUMNS = [
     {"key": "weight", "label": "Weight Carried", "score_column": "weight_score", "weighted_column": "weighted_weight"},
     {"key": "market", "label": "Market", "score_column": "market_score", "weighted_column": "weighted_market"},
     {"key": "speed", "label": "Normalised Speed Rating", "score_column": "speed_score", "weighted_column": "weighted_speed"},
+    {"key": "class_change", "label": "Class Change", "score_column": "class_change_score", "weighted_column": "weighted_class_change"},
+    {"key": "form_trend", "label": "Form Trend", "score_column": "form_trend_score", "weighted_column": "weighted_form_trend"},
+    {"key": "spell_prep", "label": "Spell / First-Up / Second-Up", "score_column": "spell_prep_score", "weighted_column": "weighted_spell_prep"},
 ]
 
 
@@ -149,7 +152,7 @@ def get_factor_effectiveness_report() -> Dict[str, Any]:
         ranked_combined = sorted(factors, key=lambda item: item.get("combined_predictive_score") or 0, reverse=True)
         for rank, item in enumerate(ranked_combined, start=1):
             item["predictive_rank"] = rank
-        return {"success": True, "provider": "PostgreSQL", "analysis_version": ANALYSIS_VERSION, "report": "factor_effectiveness", "model_version": MODEL_VERSION, "analysis_only": True, "prediction_model_changed": False, "dataset": {**dataset, "confidence": _confidence_from_sample(completed_runner_rows, winner_rows, placed_rows)}, "summary": {"best_win_factor": ranked_by_win[0] if ranked_by_win else None, "best_place_factor": ranked_by_place[0] if ranked_by_place else None, "best_combined_factor": ranked_combined[0] if ranked_combined else None, "weakest_combined_factor": ranked_combined[-1] if ranked_combined else None}, "factors": ranked_combined, "rankings": {"by_win_correlation": ranked_by_win, "by_place_correlation": ranked_by_place, "by_combined_predictive_score": ranked_combined}, "safety_note": "v2.22.0 factor analysis is observational. It does not directly change model weights or production prediction behaviour."}
+        return {"success": True, "provider": "PostgreSQL", "analysis_version": ANALYSIS_VERSION, "report": "factor_effectiveness", "model_version": MODEL_VERSION, "analysis_only": True, "prediction_model_changed": False, "dataset": {**dataset, "confidence": _confidence_from_sample(completed_runner_rows, winner_rows, placed_rows)}, "summary": {"best_win_factor": ranked_by_win[0] if ranked_by_win else None, "best_place_factor": ranked_by_place[0] if ranked_by_place else None, "best_combined_factor": ranked_combined[0] if ranked_combined else None, "weakest_combined_factor": ranked_combined[-1] if ranked_combined else None}, "factor_count": len(FACTOR_COLUMNS), "factors": ranked_combined, "rankings": {"by_win_correlation": ranked_by_win, "by_place_correlation": ranked_by_place, "by_combined_predictive_score": ranked_combined}, "safety_note": "v2.23.0 factor analysis is observational. It does not directly change model weights or production prediction behaviour."}
     except Exception as error:
         return {"success": False, "provider": "PostgreSQL", "analysis_version": ANALYSIS_VERSION, "report": "factor_effectiveness", "error": str(error)}
 
@@ -188,7 +191,7 @@ def get_factor_trend_report(limit: int = 30) -> Dict[str, Any]:
             movement = round(_to_float(recent.get("place_correlation")) - _to_float(previous.get("place_correlation")), 4)
             trend = "Improving" if movement >= 0.04 else "Declining" if movement <= -0.04 else "Stable"
             trends.append({"factor": factor["key"], "label": factor["label"], "recent_place_correlation": _to_float(recent.get("place_correlation")), "previous_place_correlation": _to_float(previous.get("place_correlation")), "movement": movement, "trend": trend, "recent_runner_count": _to_int(recent.get("runner_count")), "previous_runner_count": _to_int(previous.get("runner_count"))})
-        return {"success": True, "provider": "PostgreSQL", "analysis_version": ANALYSIS_VERSION, "report": "factor_trends", "analysis_only": True, "recent_meeting_window": limit, "trends": sorted(trends, key=lambda item: abs(item.get("movement") or 0), reverse=True), "safety_note": "v2.22.0 trend analysis is observational only and does not directly change model weights."}
+        return {"success": True, "provider": "PostgreSQL", "analysis_version": ANALYSIS_VERSION, "report": "factor_trends", "analysis_only": True, "recent_meeting_window": limit, "trends": sorted(trends, key=lambda item: abs(item.get("movement") or 0), reverse=True), "safety_note": "v2.23.0 trend analysis is observational only and does not directly change model weights."}
     except Exception as error:
         return {"success": False, "provider": "PostgreSQL", "analysis_version": ANALYSIS_VERSION, "report": "factor_trends", "error": str(error)}
 
@@ -209,7 +212,7 @@ def get_model_health_report() -> Dict[str, Any]:
         readiness_score = round((sum(1 for value in readiness_checks.values() if value) / len(readiness_checks)) * 100, 1)
         maturity = "Mature" if readiness_score >= 90 else "Developing" if readiness_score >= 60 else "Early"
         best_factor = factors[0] if factors else None; weakest_factor = factors[-1] if factors else None
-        return {"success": True, "provider": "PostgreSQL", "analysis_version": ANALYSIS_VERSION, "report": "model_health", "analysis_only": True, "prediction_model_changed": False, "model_version": MODEL_VERSION, "performance_summary": overall, "learning_dataset": dataset, "readiness": {"score": readiness_score, "maturity": maturity, "checks": readiness_checks, "minimums": {"completed_runner_rows": 1000, "winner_rows": 80, "placed_rows": 250, "track_diversity": 20, "date_diversity": 7}}, "best_factor": best_factor, "weakest_factor": weakest_factor, "recommended_next_action": _model_health_action(maturity, best_factor, weakest_factor), "safety_note": "v2.22.0 model health is observational. Production weights can change only through an authorised Promotion Controller decision."}
+        return {"success": True, "provider": "PostgreSQL", "analysis_version": ANALYSIS_VERSION, "report": "model_health", "analysis_only": True, "prediction_model_changed": False, "model_version": MODEL_VERSION, "performance_summary": overall, "learning_dataset": dataset, "readiness": {"score": readiness_score, "maturity": maturity, "checks": readiness_checks, "minimums": {"completed_runner_rows": 1000, "winner_rows": 80, "placed_rows": 250, "track_diversity": 20, "date_diversity": 7}}, "best_factor": best_factor, "weakest_factor": weakest_factor, "recommended_next_action": _model_health_action(maturity, best_factor, weakest_factor), "safety_note": "v2.23.0 model health is observational. Production weights can change only through an authorised Promotion Controller decision."}
     except Exception as error:
         return {"success": False, "provider": "PostgreSQL", "analysis_version": ANALYSIS_VERSION, "report": "model_health", "error": str(error)}
 
@@ -226,7 +229,7 @@ def _model_health_action(maturity: str, best_factor: Dict[str, Any], weakest_fac
     return "Dataset is mature enough for simulation-only weight testing."
 
 # ---------------------------------------------------------------------
-# v2.22.1 analysis-only audits
+# v2.23.0 analysis-only audits
 # ---------------------------------------------------------------------
 def get_freshness_first_up_analysis() -> Dict[str, Any]:
     """Analyse days since each horse's previous cached start. Analysis-only; production weight remains 0%."""
@@ -353,6 +356,6 @@ def get_track_condition_audit() -> Dict[str, Any]:
                    ROUND(STDDEV_POP(track_condition_score),2) AS score_stddev
             FROM rrt_runner_factor_snapshots WHERE actual_position IS NOT NULL;
         """) or {}
-        return {"success":True,"analysis_version":"2.22.1","analysis":"track_condition_audit","analysis_only":True,"production_model_changed":False,"coverage":coverage,"factor_effectiveness":track_factor,"interaction_logic_added":False,"note":"Existing Track Condition measurement is audited as-is. No track-condition interaction or production-weight change is introduced in v2.22.1."}
+        return {"success":True,"analysis_version":"2.23.0","analysis":"track_condition_audit","analysis_only":True,"production_model_changed":False,"coverage":coverage,"factor_effectiveness":track_factor,"interaction_logic_added":False,"note":"Existing Track Condition measurement is audited as-is. No track-condition interaction or production-weight change is introduced in v2.23.0."}
     except Exception as error:
-        return {"success":False,"analysis_version":"2.22.1","analysis":"track_condition_audit","error":str(error)}
+        return {"success":False,"analysis_version":"2.23.0","analysis":"track_condition_audit","error":str(error)}

@@ -4,7 +4,7 @@ import json
 from database import execute_sql, fetch_all, fetch_one, postgres_status
 
 
-SCHEMA_VERSION = "2.21.0"
+SCHEMA_VERSION = "2.23.0"
 
 
 def init_postgres_schema() -> Dict[str, Any]:
@@ -160,6 +160,10 @@ def init_postgres_schema() -> Dict[str, Any]:
             """
         )
 
+        # v2.23.0: additive 16-factor columns, safe on repeated schema initialisation.
+        for factor in ("class_change", "form_trend", "spell_prep"):
+            execute_sql(f"ALTER TABLE rrt_runner_factor_snapshots ADD COLUMN IF NOT EXISTS {factor}_score NUMERIC(6,2);")
+            execute_sql(f"ALTER TABLE rrt_runner_factor_snapshots ADD COLUMN IF NOT EXISTS weighted_{factor} NUMERIC(8,4);")
         execute_sql("ALTER TABLE rrt_runner_factor_snapshots ADD COLUMN IF NOT EXISTS speed_score NUMERIC(6,2);")
         execute_sql("ALTER TABLE rrt_runner_factor_snapshots ADD COLUMN IF NOT EXISTS meeting_rank INTEGER;")
         execute_sql("ALTER TABLE rrt_runner_factor_snapshots ADD COLUMN IF NOT EXISTS win_score NUMERIC(8,2);")
@@ -514,8 +518,8 @@ def init_postgres_schema() -> Dict[str, Any]:
                 active = EXCLUDED.active;
             """,
             (
-                "2.22.0",
-                "RRT Predictor v2.22.0 Top 5 output, autonomous adaptive control and Promotion Controller release.",
+                "2.23.0",
+                "RRT Predictor v2.23.0 Top 5 output, autonomous adaptive control and Promotion Controller release.",
                 True,
             ),
         )
@@ -761,7 +765,7 @@ def save_prediction_snapshot(prediction_snapshot: Dict[str, Any]) -> Dict[str, A
                 runner_count,
                 prediction_json
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
             ON CONFLICT (meeting_id, model_version)
             DO UPDATE SET
                 prediction_type = EXCLUDED.prediction_type,
@@ -971,7 +975,7 @@ def save_performance_snapshot(performance_snapshot: Dict[str, Any]) -> Dict[str,
                 trifecta_strike_rate,
                 performance_json
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
             ON CONFLICT (meeting_id, model_version)
             DO UPDATE SET
                 track = EXCLUDED.track,
@@ -1191,6 +1195,8 @@ def save_runner_factor_snapshots(prediction_snapshot: Dict[str, Any]) -> Dict[st
                     weighted_barrier,
                     weighted_weight,
                     weighted_market, weighted_speed,
+                    class_change_score, form_trend_score, spell_prep_score,
+                    weighted_class_change, weighted_form_trend, weighted_spell_prep,
                     factor_json
                 )
                 VALUES (
@@ -1198,7 +1204,7 @@ def save_runner_factor_snapshots(prediction_snapshot: Dict[str, Any]) -> Dict[st
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s::jsonb
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb
                 )
                 ON CONFLICT (meeting_id, model_version, runner_key)
                 DO UPDATE SET
@@ -1244,6 +1250,12 @@ def save_runner_factor_snapshots(prediction_snapshot: Dict[str, Any]) -> Dict[st
                     weighted_weight = EXCLUDED.weighted_weight,
                     weighted_market = EXCLUDED.weighted_market,
                     weighted_speed = EXCLUDED.weighted_speed,
+                    class_change_score = EXCLUDED.class_change_score,
+                    form_trend_score = EXCLUDED.form_trend_score,
+                    spell_prep_score = EXCLUDED.spell_prep_score,
+                    weighted_class_change = EXCLUDED.weighted_class_change,
+                    weighted_form_trend = EXCLUDED.weighted_form_trend,
+                    weighted_spell_prep = EXCLUDED.weighted_spell_prep,
                     factor_json = EXCLUDED.factor_json,
                     updated_at = NOW();
                 """,
@@ -1293,6 +1305,8 @@ def save_runner_factor_snapshots(prediction_snapshot: Dict[str, Any]) -> Dict[st
                     weighted.get("weight"),
                     weighted.get("market_price"),
                     weighted.get("speed_rating"),
+                    breakdown.get("class_change"), breakdown.get("form_trend"), breakdown.get("spell_prep"),
+                    weighted.get("class_change"), weighted.get("form_trend"), weighted.get("spell_prep"),
                     json.dumps(runner, default=str),
                 ),
             )

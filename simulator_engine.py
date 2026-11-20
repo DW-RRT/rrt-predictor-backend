@@ -5,8 +5,8 @@ import uuid
 from database import fetch_all, fetch_one, execute_sql
 
 
-SIMULATOR_VERSION = "2.22.2"
-MODEL_VERSION = "2.22.2"
+SIMULATOR_VERSION = "2.23.0"
+MODEL_VERSION = "2.23.0"
 
 
 CURRENT_MODEL_WEIGHTS = {
@@ -23,6 +23,7 @@ CURRENT_MODEL_WEIGHTS = {
     "weight": 2.0,
     "market": 14.0,
     "speed": 10.0,
+    "class_change": 0.0, "form_trend": 0.0, "spell_prep": 0.0,
 }
 
 ROLLBACK_MODEL_WEIGHTS = {
@@ -57,6 +58,7 @@ DEFAULT_TEST_WEIGHTS = {
     "weight": 2.0,
     "market": 14.0,
     "speed": 10.0,
+    "class_change": 0.0, "form_trend": 0.0, "spell_prep": 0.0,
 }
 
 
@@ -116,6 +118,9 @@ FACTOR_SCORE_COLUMNS = {
     "weight": "weight_score",
     "market": "market_score",
     "speed": "speed_score",
+    "class_change": "class_change_score",
+    "form_trend": "form_trend_score",
+    "spell_prep": "spell_prep_score",
 }
 
 
@@ -178,7 +183,7 @@ def _load_completed_runner_rows(min_meeting_date: Optional[str]=None, max_meetin
         "actual_position IS NOT NULL",
         "race_number IS NOT NULL",
         "meeting_id IS NOT NULL",
-        "model_version IN ('2.18.3','2.18.4','2.19.0','2.19.1','2.19.2','2.19.3','2.19.4','2.19.5a','2.19.5b','2.19.6','2.20.0','2.20.0a','2.20.1','2.21.0','2.22.0','2.22.1','2.22.2')",
+        "model_version IN ('2.18.3','2.18.4','2.19.0','2.19.1','2.19.2','2.19.3','2.19.4','2.19.5a','2.19.5b','2.19.6','2.20.0','2.20.0a','2.20.1','2.21.0','2.22.0','2.22.1','2.22.2','2.23.0')",
     ]
     params: List[Any] = []
     if min_meeting_date:
@@ -194,7 +199,8 @@ def _load_completed_runner_rows(min_meeting_date: Optional[str]=None, max_meetin
                market_price, market_rank, last10_score, win_place_score,
                track_record_score, distance_record_score, track_distance_record_score,
                track_condition_score, trainer_score, jockey_score, trainer_jockey_score,
-               barrier_score, weight_score, market_score, speed_score, actual_position, actual_price,
+               barrier_score, weight_score, market_score, speed_score,
+               class_change_score, form_trend_score, spell_prep_score, actual_position, actual_price,
                hit_win, hit_place, factor_json
         FROM rrt_runner_factor_snapshots
         WHERE {where_sql}
@@ -487,7 +493,7 @@ def _sensitivity_interpretation(
 
     return "Moderate sensitivity: rankings changed but outcome improvement was not proven."
 
-def run_weight_simulation(test_weights: Optional[Dict[str, Any]]=None, simulation_name: str="v2.22.2 analysis-only simulation", notes: str="", min_meeting_date: Optional[str]=None, max_meeting_date: Optional[str]=None, roughie_min_price: float=7.0, roughie_min_market_rank: int=5, roughie_min_score: float=50.0, save_result: bool=True,
+def run_weight_simulation(test_weights: Optional[Dict[str, Any]]=None, simulation_name: str="v2.23.0 analysis-only simulation", notes: str="", min_meeting_date: Optional[str]=None, max_meeting_date: Optional[str]=None, roughie_min_price: float=7.0, roughie_min_market_rank: int=5, roughie_min_score: float=50.0, save_result: bool=True,
     simulation_group: str = "manual",
     factor_tested: Optional[str] = None,
     old_weight: Optional[float] = None,
@@ -633,14 +639,14 @@ def run_default_simulation_suite(
             result = run_weight_simulation(
                 test_weights=test_weights,
                 simulation_name=str(label),
-                notes="v2.22.2 active-baseline Top 20 Value Index suite",
+                notes="v2.23.0 active-baseline Top 20 Value Index suite",
                 min_meeting_date=min_meeting_date,
                 max_meeting_date=max_meeting_date,
                 roughie_min_price=roughie_min_price,
                 roughie_min_market_rank=roughie_min_market_rank,
                 roughie_min_score=roughie_min_score,
                 save_result=True,
-                simulation_group="v2.22.2 active-baseline Top 20 Value Index suite",
+                simulation_group="v2.23.0 active-baseline Top 20 Value Index suite",
                 factor_tested=factor,
                 old_weight=old_weight,
                 new_weight=new_weight,
@@ -721,10 +727,10 @@ def run_production_calibration(
     min_meeting_date: Optional[str] = None,
     max_meeting_date: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run the retained production-calibration comparison under v2.22.2 metadata."""
+    """Run the retained production-calibration comparison under v2.23.0 metadata."""
     return run_weight_simulation(
         test_weights=CURRENT_MODEL_WEIGHTS,
-        simulation_name="v2.22.2 production calibration",
+        simulation_name="v2.23.0 production calibration",
         notes="Rollback baseline versus active calibrated production weights on completed native full-field rows.",
         min_meeting_date=min_meeting_date,
         max_meeting_date=max_meeting_date,
@@ -732,7 +738,7 @@ def run_production_calibration(
         roughie_min_market_rank=5,
         roughie_min_score=50.0,
         save_result=True,
-        simulation_group="v2.22.2 production calibration",
+        simulation_group="v2.23.0 production calibration",
     )
 
 
@@ -767,23 +773,23 @@ def get_simulation_report(simulation_id: Optional[str]=None) -> Dict[str, Any]:
 
 
 def run_no_market_comparison(min_meeting_date: Optional[str]=None, max_meeting_date: Optional[str]=None) -> Dict[str, Any]:
-    """v2.22.2 analysis-only comparison: remove Market and normalise remaining active weights."""
+    """v2.23.0 analysis-only comparison: remove Market and normalise remaining active weights."""
     active = _active_weights()
     no_market = dict(active)
     no_market["market"] = 0.0
     remaining = sum(max(0.0, _to_float(v)) for v in no_market.values())
     if remaining <= 0:
-        return {"success":False,"analysis_version":"2.22.1","error":"No positive non-market weight available."}
+        return {"success":False,"analysis_version":"2.23.0","error":"No positive non-market weight available."}
     normalised = {k: round((max(0.0,_to_float(v))/remaining)*100.0,6) for k,v in no_market.items()}
     result = run_weight_simulation(
         test_weights=normalised,
-        simulation_name="v2.22.2 No-Market historical comparison",
+        simulation_name="v2.23.0 No-Market historical comparison",
         notes="Analysis only: Market removed; all remaining active production weights proportionally normalised. Production is unchanged.",
         min_meeting_date=min_meeting_date,
         max_meeting_date=max_meeting_date,
         save_result=True,
-        simulation_group="v2.22.2 no-market-analysis",
+        simulation_group="v2.23.0 no-market-analysis",
     )
     if isinstance(result, dict):
-        result.update({"analysis_version":"2.22.2","analysis":"no_market_comparison","analysis_only":True,"market_removed":True,"production_weights_changed":False,"normalised_no_market_weights":normalised,"saved_for_reporting":True})
+        result.update({"analysis_version":"2.23.0","analysis":"no_market_comparison","analysis_only":True,"market_removed":True,"production_weights_changed":False,"normalised_no_market_weights":normalised,"saved_for_reporting":True})
     return result

@@ -13,11 +13,11 @@ from selection_intelligence import get_latest_selection_analysis
 from profile_cache_engine import get_historical_horse_leaderboard, get_strike_rate_leaderboard, get_profile_cache_summary
 
 
-REPORT_VERSION = "2.22.2"
-ANALYTICS_VERSION = "2.22.2"
-DATABASE_SCHEMA_VERSION = "2.21.0"
-MODEL_VERSION = "2.22.2"
-LEARNING_VERSION = "2.22.2"
+REPORT_VERSION = "2.23.0"
+ANALYTICS_VERSION = "2.23.0"
+DATABASE_SCHEMA_VERSION = "2.23.0"
+MODEL_VERSION = "2.23.0"
+LEARNING_VERSION = "2.23.0"
 
 
 
@@ -948,6 +948,19 @@ def _track_rollup_sql(order_clause: str, having_clause: str = "") -> str:
     """
 
 
+def _learning_sixteen_factor_status() -> Dict[str, Any]:
+    """Lightweight, backward-compatible learning report extension."""
+    factors = ("last10", "win_place", "track_record", "distance_record", "track_distance", "track_condition", "trainer", "jockey", "trainer_jockey", "barrier", "weight", "market", "speed", "class_change", "form_trend", "spell_prep")
+    try:
+        active = fetch_one("SELECT model_version, weights_json FROM rrt_model_weight_sets WHERE status='Active' ORDER BY activated_at DESC NULLS LAST,created_at DESC LIMIT 1;") or {}
+        weights = active.get('weights_json') or {}
+        return {'factor_count':16, 'factor_names':list(factors), 'active_weight_set_version':active.get('model_version'),
+                'active_weights':{k:weights.get(k,0) for k in factors},
+                'new_factor_status':'Captured in v2.23.0 snapshots; historical learning retained'}
+    except Exception as error:
+        return {'factor_count':16,'factor_names':list(factors),'error':str(error)}
+
+
 def _learning_base() -> Dict[str, Any]:
     summary = fetch_one(_learning_summary_sql()) or {}
     h2h = fetch_one(
@@ -975,6 +988,7 @@ def _learning_base() -> Dict[str, Any]:
     confidence = _learning_confidence(meeting_count, race_count, unique_tracks, unique_dates, model_count)
     return {
         "summary": summary,
+        "sixteen_factor_status": _learning_sixteen_factor_status(),
         "head_to_head": {
             "rrt_wins": _to_int(h2h.get("rrt_wins")),
             "pf_ai_wins": _to_int(h2h.get("pf_ai_wins")),
@@ -1556,7 +1570,7 @@ def _learning_no_market_summary() -> Dict[str, Any]:
             """
             SELECT simulation_json, created_at
             FROM rrt_weight_simulations
-            WHERE simulation_group IN ('v2.22.2 no-market-analysis','v2.22.1 no-market-analysis')
+            WHERE simulation_group IN ('v2.23.0 no-market-analysis','v2.23.0 no-market-analysis')
             ORDER BY created_at DESC
             LIMIT 1;
             """
@@ -1975,7 +1989,7 @@ def get_learning_recommendations() -> Dict[str, Any]:
             speed_calibration,
         )
 
-        # v2.22.1 HTML/PDF responsiveness:
+        # v2.23.0 HTML/PDF responsiveness:
         # Freshness is now validated and retained.
         # Track Condition and Model Health reuse the factor analysis already calculated.
         # The expensive No-Market simulation is deferred to its dedicated endpoint.
@@ -2254,7 +2268,7 @@ def generate_learning_report_html() -> str:
         '<h2>Dataset Audit</h2>',
         _html_audit_panels(dataset),
         '<h2>Selection Intelligence</h2>',
-        '<div class="note">Selection Intelligence v2.22.2 analyses completed native full-field races across Top 1 to Top 5 selection depth. Top 3 is the retail-focus comparison; Top 4 and Top 5 show the additional winner coverage gained by broadening the displayed selections. Analysis remains evidence-only and does not change production prediction logic.</div>',
+        '<div class="note">Selection Intelligence v2.23.0 analyses completed native full-field races across Top 1 to Top 5 selection depth. Top 3 is the retail-focus comparison; Top 4 and Top 5 show the additional winner coverage gained by broadening the displayed selections. Analysis remains evidence-only and does not change production prediction logic.</div>',
         _html_selection_depth(selection_summary),
         _html_table(['Metric','Value'], [
             ['Near Miss Rate', selection_summary.get('near_miss_rate')],
@@ -2266,7 +2280,7 @@ def generate_learning_report_html() -> str:
             [i.get('priority'), i.get('area'), i.get('recommendation'), i.get('evidence')]
             for i in selection_recommendations[:8]
         ]),
-        '<div class="note"><strong>Trifecta:</strong> v2.22.2 stores the selected five-runner box result. A hit requires all official first three finishers to be contained in the box.</div>',
+        '<div class="note"><strong>Trifecta:</strong> v2.23.0 stores the selected five-runner box result. A hit requires all official first three finishers to be contained in the box.</div>',
         f'<div class="note"><strong>Learning Recommendation:</strong> {escape(str(status.get("recommendation")))}</div>',
         '<h2>Current Model Performance</h2>',
         _html_table(['Metric','Value'], [['Readiness Score', ((report.get('model_health') or {}).get('readiness') or {}).get('score')], ['Dataset Maturity', ((report.get('model_health') or {}).get('readiness') or {}).get('maturity')], ['Next Action', (report.get('model_health') or {}).get('recommended_next_action')]]),
@@ -2395,7 +2409,7 @@ def generate_learning_report_pdf_bytes() -> bytes:
         ["Database schema",DATABASE_SCHEMA_VERSION],
         ["Prediction model",MODEL_VERSION]
     ], [7*cm,9*cm]))
-    story.append(Paragraph("Trifecta v2.22.2 result history is stored at meeting level. A hit requires all official first three finishers to be contained in the selected five-runner box.", styles["BodyText"]))
+    story.append(Paragraph("Trifecta v2.23.0 result history is stored at meeting level. A hit requires all official first three finishers to be contained in the selected five-runner box.", styles["BodyText"]))
     story.append(Paragraph("Learning Recommendation", styles["RRTHeading"])); story.append(Paragraph(escape(str(status.get("recommendation"))), styles["BodyText"]))
     story.append(Paragraph("Current Model Performance", styles["RRTHeading"]))
     story.append(t(["Metric","Value"], [["Overall Accuracy",_pct(dataset.get('avg_overall_accuracy'))],["Top Win",_pct(dataset.get('avg_top_win_strike_rate'))],["Each Way",_pct(dataset.get('avg_each_way_strike_rate'))],["Roughie E/Way",_pct(dataset.get('avg_roughie_strike_rate'))],["Double",_pct(dataset.get('avg_double_strike_rate'))],["Quadrella",_pct(dataset.get('avg_quaddie_strike_rate'))],["Race Data AI Top Win",_pct(dataset.get('avg_pf_ai_top_win_strike_rate'))],["RRT Advantage",_pct(dataset.get('avg_rrt_vs_pf_ai_gap'))],["RRT / Race Data AI / Ties",f"{h2h.get('rrt_wins')} / {h2h.get('pf_ai_wins')} / {h2h.get('ties')}"]], [7*cm,9*cm]))
@@ -2473,7 +2487,7 @@ def generate_learning_report_pdf_bytes() -> bytes:
     doc.build(story); buffer.seek(0); return buffer.getvalue()
 
 # ---------------------------------------------------------------------
-# v2.22.1 RRT Predictor Systems Report
+# v2.23.0 RRT Predictor Systems Report
 # ---------------------------------------------------------------------
 
 def get_systems_report() -> Dict[str, Any]:
@@ -2535,7 +2549,7 @@ def get_systems_report() -> Dict[str, Any]:
             "release": {
                 "backend_version": REPORT_VERSION,
                 "model_release": MODEL_VERSION,
-                "database_schema_version": "2.21.0",
+                "database_schema_version": "2.23.0",
                 "production_weight_set": active.get("model_version"),
                 "promotion_controller_mode": promotion.get("promotion_mode"),
             },
@@ -2566,7 +2580,7 @@ def get_systems_report() -> Dict[str, Any]:
                 "automatic_live_promotion": promotion.get("automatic_weight_changes_enabled"),
                 "production_weights_changed_by_report": False,
             },
-            "next_phase": "v2.22.1 autonomous learning is LIVE and validated. Continue unattended results processing, adaptive candidate evaluation and Promotion Controller gating; future production weight changes remain subject to all configured safety gates.",
+            "next_phase": "v2.23.0 autonomous learning is LIVE and validated. Continue unattended results processing, adaptive candidate evaluation and Promotion Controller gating; future production weight changes remain subject to all configured safety gates.",
         }
     except Exception as error:
         return {
@@ -2592,7 +2606,7 @@ def generate_systems_report_html() -> str:
         for k, v in counts.items()
     )
     return f"""
-    <html><head><title>RRT Predictor Systems Report v2.22.1</title>
+    <html><head><title>RRT Predictor Systems Report v2.23.0</title>
     <style>body{{font-family:Arial,sans-serif;margin:32px;color:#222}}table{{border-collapse:collapse;width:100%;margin:12px 0 24px}}td,th{{border:1px solid #bbb;padding:8px;text-align:left}}th{{background:#eee}}.ok{{color:#087830;font-weight:bold}}</style></head>
     <body><h1>RRT Predictor Systems Report</h1>
     <p><strong>Generated:</strong> {escape(str(report.get('generated_at')))}</p>

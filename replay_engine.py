@@ -5,8 +5,8 @@ import uuid
 
 from database import execute_sql, fetch_all, fetch_one
 
-REPLAY_VERSION = "2.22.1"
-MODEL_VERSION = "2.22.1"
+REPLAY_VERSION = "2.23.0"
+MODEL_VERSION = "2.23.0"
 
 ROLLBACK_WEIGHTS: Dict[str, float] = {
     "last10": 0.15,
@@ -22,6 +22,7 @@ ROLLBACK_WEIGHTS: Dict[str, float] = {
     "weight": 0.02,
     "market": 0.03,
     "speed": 0.0,
+    "class_change": 0.0, "form_trend": 0.0, "spell_prep": 0.0,
 }
 
 DEFAULT_WEIGHTS: Dict[str, float] = {
@@ -38,6 +39,7 @@ DEFAULT_WEIGHTS: Dict[str, float] = {
     "weight": 0.03,
     "market": 0.14,
     "speed": 0.0,
+    "class_change": 0.0, "form_trend": 0.0, "spell_prep": 0.0,
 }
 
 FACTOR_COLUMNS = {
@@ -54,6 +56,9 @@ FACTOR_COLUMNS = {
     "weight": "weight_score",
     "market": "market_score",
     "speed": "speed_score",
+    "class_change": "class_change_score",
+    "form_trend": "form_trend_score",
+    "spell_prep": "spell_prep_score",
 }
 
 
@@ -95,7 +100,7 @@ def _dataset(min_meeting_date: Optional[str], max_meeting_date: Optional[str], m
         clauses.append("model_version = %s")
         params.append(model_version)
     else:
-        clauses.append("model_version IN ('2.18.3','2.18.4','2.19.0','2.19.1','2.19.2','2.19.3','2.19.4','2.19.5a','2.19.5b','2.19.6','2.20.0','2.20.0a','2.20.1','2.21.0','2.22.0')")
+        clauses.append("model_version IN ('2.18.3','2.18.4','2.19.0','2.19.1','2.19.2','2.19.3','2.19.4','2.19.5a','2.19.5b','2.19.6','2.20.0','2.20.0a','2.20.1','2.21.0','2.22.0','2.22.1','2.22.2','2.23.0')")
     return fetch_all(
         f"""
         SELECT meeting_id, model_version, track, meeting_date, race_id, race_number,
@@ -104,7 +109,8 @@ def _dataset(min_meeting_date: Optional[str], max_meeting_date: Optional[str], m
                last10_score, win_place_score, track_record_score,
                distance_record_score, track_distance_record_score,
                track_condition_score, trainer_score, jockey_score,
-               trainer_jockey_score, barrier_score, weight_score, market_score, speed_score
+               trainer_jockey_score, barrier_score, weight_score, market_score, speed_score,
+               class_change_score, form_trend_score, spell_prep_score
         FROM rrt_runner_factor_snapshots
         WHERE {' AND '.join(clauses)}
         ORDER BY meeting_date, meeting_id, race_number, runner_key;
@@ -186,7 +192,7 @@ def _metrics(groups: Dict[Tuple[Any, Any], List[Dict[str, Any]]], score_key: str
 
 
 def run_historical_replay(
-    replay_name: str = "v2.22.0 production-versus-candidate replay",
+    replay_name: str = "v2.23.0 production-versus-candidate replay",
     test_weights: Optional[Dict[str, Any]] = None,
     min_meeting_date: Optional[str] = None,
     max_meeting_date: Optional[str] = None,
