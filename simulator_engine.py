@@ -1,6 +1,7 @@
 from typing import Any, Dict, List, Optional
 import json
 import uuid
+import hashlib
 
 from database import fetch_all, fetch_one, execute_sql
 
@@ -63,6 +64,9 @@ DEFAULT_TEST_WEIGHTS = {
 
 
 DEFAULT_SINGLE_FACTOR_SUITE = [
+    {"factor": "class_change", "change": 1.0, "label": "Class Change +1"},
+    {"factor": "form_trend", "change": 1.0, "label": "Form Trend +1"},
+    {"factor": "spell_prep", "change": 1.0, "label": "Spell Preparation +1"},
     {"factor":"speed","change":3.0,"label":"Speed Rating +3"},
     {"factor":"speed","change":5.0,"label":"Speed Rating +5"},
     {"factor":"speed","change":7.0,"label":"Speed Rating +7"},
@@ -178,7 +182,34 @@ def _score_runner_from_weights(row: Dict[str, Any], weights: Dict[str, float]) -
     return round(weighted_sum / weight_total, 2)
 
 
-def _load_completed_runner_rows(min_meeting_date: Optional[str]=None, max_meeting_date: Optional[str]=None) -> List[Dict[str, Any]]:
+
+_NEW_FACTORS = ("class_change", "form_trend", "spell_prep")
+
+def needs_new_factors(*weight_sets):
+    return any(float(w.get(k) or 0) > 0 for w in weight_sets for k in _NEW_FACTORS)
+
+def dataset_fingerprint(rows):
+    columns = ("meeting_id", "race_number", "runner_key", "model_version", "actual_position", "market_price", "market_rank", *FACTOR_SCORE_COLUMNS.values())
+    records = sorted(json.dumps([r.get(c) for c in columns], default=str, separators=(",", ":")) for r in rows)
+    return hashlib.sha256("\n".join(records).encode()).hexdigest()
+
+
+def eligible_rows(rows):
+    # Conservative: reject the entire captured race, including unresolved runners.
+    groups = {}
+    for row in rows:
+        groups.setdefault((row.get("meeting_id"), row.get("race_number")), []).append(row)
+    return [r for group in groups.values()
+            if len(group) >= 2
+            and len({r.get("runner_key") for r in group}) == len(group)
+            and all(r.get("runner_key") is not None and r.get("actual_position") is not None
+                    and int(r["actual_position"]) > 0
+                    and all(r.get(k + "_score") is not None for k in _NEW_FACTORS) for r in group)
+            and any(r["actual_position"] == 1 for r in group)
+            for r in group]
+
+
+def _load_completed_runner_rows(min_meeting_date: Optional[str]=None, max_meeting_date: Optional[str]=None, strict: bool=False) -> List[Dict[str, Any]]:
     where_parts = [
         "actual_position IS NOT NULL",
         "race_number IS NOT NULL",
@@ -192,6 +223,9 @@ def _load_completed_runner_rows(min_meeting_date: Optional[str]=None, max_meetin
     if max_meeting_date:
         where_parts.append("meeting_date <= %s")
         params.append(max_meeting_date)
+    if strict:
+        where_parts.remove("actual_position IS NOT NULL")
+        where_parts.append("model_version = '2.23.0'")
     where_sql = " AND ".join(where_parts)
     return fetch_all(f"""
         SELECT meeting_id, model_version, track, meeting_date, race_id, race_number,
@@ -317,7 +351,7 @@ def _evaluate_grouped_races(grouped: Dict[str, List[Dict[str, Any]]], weights: D
     return {
         "race_count": race_count,
         "selection_totals": {"top1_win_total": race_count, "top1_win_hits": top1_win_hits, "top4_win_total": race_count, "top4_win_hits": top_win_hits, "each_way_total": each_way_total, "each_way_hits": each_way_hits, "roughie_total": roughie_total, "roughie_hits": roughie_hits},
-        "metrics": {"top1_win_strike_rate": top1_rate, "top4_winner_coverage_rate": top_win_rate, "each_way_strike_rate": each_way_rate, "roughie_strike_rate": roughie_rate, "overall_accuracy": overall},
+        "metrics": {"top5_winner_coverage_rate": round(100 * (winner_rank_bands["top_4"] + winner_rank_bands["rank_5"]) / race_count, 2) if race_count else 0.0, "top1_win_strike_rate": top1_rate, "top4_winner_coverage_rate": top_win_rate, "each_way_strike_rate": each_way_rate, "roughie_strike_rate": roughie_rate, "overall_accuracy": overall},
         "winner_rank_bands": {k: {"count": v, "rate": round((v / race_count) * 100, 2) if race_count else 0.0} for k, v in winner_rank_bands.items()},
         "race_results_preview": race_results[:25],
     }
@@ -506,11 +540,17 @@ def run_weight_simulation(test_weights: Optional[Dict[str, Any]]=None, simulatio
         grouped = _preloaded_grouped if _preloaded_grouped is not None else _group_by_race(rows)
         current_weights = _normalise_weights(_active_weights())
         proposed_weights = _normalise_weights(test_weights or current_weights)
+        strict = needs_new_factors(current_weights, proposed_weights)
+        if strict:
+            rows = eligible_rows(_load_completed_runner_rows(min_meeting_date, max_meeting_date, strict=True))
+            grouped = _group_by_race(rows)
+        if not grouped:
+            return {"success": False, "error": "No eligible completed races", "dataset": {"completed_runner_rows": 0, "race_count": 0, "strict_new_factors": strict}}
         current_result = _evaluate_grouped_races(grouped, current_weights, 0.0, 0, 0.0)
         simulated_result = _evaluate_grouped_races(grouped, proposed_weights, 0.0, 0, 0.0)
         cm = current_result.get("metrics") or {}
         sm = simulated_result.get("metrics") or {}
-        improvement = {k: round(_to_float(sm.get(k)) - _to_float(cm.get(k)), 2) for k in ["top1_win_strike_rate", "top4_winner_coverage_rate", "each_way_strike_rate", "roughie_strike_rate", "overall_accuracy"]}
+        improvement = {k: round(_to_float(sm.get(k)) - _to_float(cm.get(k)), 2) for k in ["top1_win_strike_rate", "top4_winner_coverage_rate", "top5_winner_coverage_rate", "each_way_strike_rate", "roughie_strike_rate", "overall_accuracy"]}
         simulation_id = str(uuid.uuid4())
         response = {
             "success": True,
@@ -526,7 +566,7 @@ def run_weight_simulation(test_weights: Optional[Dict[str, Any]]=None, simulatio
             "change_amount": change_amount,
             "analysis_only": True,
             "prediction_model_changed": False,
-            "dataset": {"completed_runner_rows": len(rows), "race_count": len(grouped), "min_meeting_date": min_meeting_date, "max_meeting_date": max_meeting_date},
+            "dataset": {"fingerprint": dataset_fingerprint(rows), "strict_new_factors": strict, "completed_runner_rows": len(rows), "race_count": len(grouped), "min_meeting_date": min_meeting_date, "max_meeting_date": max_meeting_date},
             "roughie_rules": {"method": "value_ranked_from_meeting_ranks_5_to_20", "thresholds_applied": False, "top_20_framework": True},
             "current_weights": current_weights,
             "test_weights": proposed_weights,

@@ -87,7 +87,9 @@ def _score(row: Dict[str, Any], weights: Dict[str, float]) -> float:
     return round(sum(_float(row.get(column), 50.0) * weights[key] for key, column in FACTOR_COLUMNS.items()), 4)
 
 
-def _dataset(min_meeting_date: Optional[str], max_meeting_date: Optional[str], model_version: Optional[str]) -> List[Dict[str, Any]]:
+from simulator_engine import needs_new_factors, eligible_rows, dataset_fingerprint
+
+def _dataset(min_meeting_date: Optional[str], max_meeting_date: Optional[str], model_version: Optional[str], strict: bool=False) -> List[Dict[str, Any]]:
     clauses = ["actual_position IS NOT NULL", "race_number IS NOT NULL"]
     params: List[Any] = []
     if min_meeting_date:
@@ -101,6 +103,10 @@ def _dataset(min_meeting_date: Optional[str], max_meeting_date: Optional[str], m
         params.append(model_version)
     else:
         clauses.append("model_version IN ('2.18.3','2.18.4','2.19.0','2.19.1','2.19.2','2.19.3','2.19.4','2.19.5a','2.19.5b','2.19.6','2.20.0','2.20.0a','2.20.1','2.21.0','2.22.0','2.22.1','2.22.2','2.23.0')")
+    if strict:
+        clauses.remove("actual_position IS NOT NULL")
+        clauses.append("model_version = '2.23.0'")
+    clauses.append("meeting_id IS NOT NULL")
     return fetch_all(
         f"""
         SELECT meeting_id, model_version, track, meeting_date, race_id, race_number,
@@ -120,7 +126,7 @@ def _dataset(min_meeting_date: Optional[str], max_meeting_date: Optional[str], m
 
 
 def _race_key(row: Dict[str, Any]) -> Tuple[Any, Any]:
-    return row.get("meeting_id"), row.get("race_id") or row.get("race_number")
+    return row.get("meeting_id"), row.get("race_number")
 
 
 def _metrics(groups: Dict[Tuple[Any, Any], List[Dict[str, Any]]], score_key: str) -> Dict[str, Any]:
@@ -208,6 +214,13 @@ def run_historical_replay(
         groups: Dict[Tuple[Any, Any], List[Dict[str, Any]]] = {}
         active_row=fetch_one("SELECT weights_json FROM rrt_model_weight_sets WHERE status='Active' ORDER BY activated_at DESC NULLS LAST,created_at DESC LIMIT 1;") or {}
         current_weights = _normalise_weights(active_row.get("weights_json") or DEFAULT_WEIGHTS)
+        if test_weights is None:
+            weights = current_weights
+        strict = needs_new_factors(current_weights, weights)
+        if strict:
+            rows = eligible_rows(_dataset(min_meeting_date, max_meeting_date, model_version, strict=True))
+        if not rows:
+            return {"success": False, "error": "No eligible completed races", "dataset": {"runner_count": 0, "race_count": 0, "strict_new_factors": strict}}
         for row in rows:
             row["current_score"] = _score(row, current_weights)
             row["replay_score"] = _score(row, weights)
@@ -224,7 +237,7 @@ def run_historical_replay(
             "replay_id": replay_id, "replay_name": replay_name, "analysis_only": True,
             "production_weights_changed": False, "model_version": model_version or MODEL_VERSION,
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "dataset": {"runner_count": len(rows), "race_count": len(groups), "meeting_count": len({r.get('meeting_id') for r in rows}),
+            "dataset": {"fingerprint": dataset_fingerprint(rows), "strict_new_factors": strict, "runner_count": len(rows), "race_count": len(groups), "meeting_count": len({r.get('meeting_id') for r in rows}),
                         "min_meeting_date": min((r.get("meeting_date") for r in rows if r.get("meeting_date") is not None), default=None),
                         "max_meeting_date": max((r.get("meeting_date") for r in rows if r.get("meeting_date") is not None), default=None)},
             "production_weights": current_weights, "candidate_weights": weights,

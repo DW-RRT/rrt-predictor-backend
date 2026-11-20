@@ -79,7 +79,7 @@ def _load_completed_rows(
             market_price, market_rank, last10_score, win_place_score,
             track_record_score, distance_record_score, track_distance_record_score,
             track_condition_score, trainer_score, jockey_score, trainer_jockey_score,
-            barrier_score, weight_score, market_score, speed_score, actual_position, actual_price,
+            barrier_score, weight_score, market_score, speed_score, class_change_score, form_trend_score, spell_prep_score, actual_position, actual_price,
             hit_win, hit_place
         FROM rrt_runner_factor_snapshots
         WHERE {" AND ".join(where_parts)}
@@ -243,10 +243,14 @@ def _factor_gap_summary(winner: Dict[str, Any], top4: List[Dict[str, Any]]) -> L
 
     avg_top4: Dict[str, float] = {}
     for column, label in FACTOR_COLUMNS:
+        if winner.get(column) is None or any(item.get(column) is None for item in top4):
+            continue
         avg_top4[column] = round(sum(_to_float(item.get(column), 50.0) for item in top4) / max(len(top4), 1), 2)
 
     gaps = []
     for column, label in FACTOR_COLUMNS:
+        if column not in avg_top4:
+            continue
         winner_score = round(_to_float(winner.get(column), 50.0), 2)
         top4_average = avg_top4.get(column, 50.0)
         gap = round(winner_score - top4_average, 2)

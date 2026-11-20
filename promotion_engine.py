@@ -138,13 +138,13 @@ def _candidate_weights(
     return _normalise(candidate)
 
 
-def _recent_shadow_passes() -> int:
+def _recent_shadow_passes(active_version=None, candidate_weights=None) -> int:
     required_previous = max(0, REQUIRED_SHADOW_PASSES - 1)
     if required_previous == 0:
         return 0
     rows = fetch_all(
         """
-        SELECT decision
+        SELECT decision, from_weight_set, proposed_weights_json, gate_json
         FROM rrt_weight_promotion_audit
         ORDER BY created_at DESC
         LIMIT %s;
@@ -153,18 +153,23 @@ def _recent_shadow_passes() -> int:
     )
     consecutive = 0
     for row in rows:
-        if row.get("decision") not in {"Approved-Shadow", "Promoted"}:
+        if (row.get("decision") != "Approved-Shadow" or row.get("from_weight_set") != active_version or row.get("proposed_weights_json") != candidate_weights or not (row.get("gate_json") or {}).get("passed")):
             break
         consecutive += 1
     return consecutive
 
 
-def _gate(dataset: Dict[str, Any], simulation: Dict[str, Any], replay: Dict[str, Any]) -> Dict[str, Any]:
+from simulator_engine import needs_new_factors
+
+def _gate(dataset: Dict[str, Any], simulation: Dict[str, Any], replay: Dict[str, Any], active_version=None, candidate_weights=None) -> Dict[str, Any]:
     simulation_improvement = simulation.get("improvement") or {}
     replay_improvement = replay.get("improvement") or {}
     sensitivity = simulation.get("sensitivity") or {}
 
+    sd = simulation.get("dataset") or {}
+    rd = replay.get("dataset") or {}
     checks = {
+        "successful_comparable_evaluations": bool(simulation.get("success") and replay.get("success") and sd.get("fingerprint") and sd.get("fingerprint") == rd.get("fingerprint") and sd.get("race_count") == rd.get("race_count") and sd.get("completed_runner_rows") == rd.get("runner_count")),
         "minimum_native_races": dataset.get("native_completed_races", 0) >= MIN_NATIVE_RACES,
         "minimum_completed_runners": dataset.get("completed_runner_rows", 0) >= MIN_COMPLETED_RUNNERS,
         "simulator_overall_improvement": _float(simulation_improvement.get("overall_accuracy")) >= MIN_OVERALL_IMPROVEMENT,
@@ -179,8 +184,11 @@ def _gate(dataset: Dict[str, Any], simulation: Dict[str, Any], replay: Dict[str,
         "replay_top5_not_degraded": _float(replay_improvement.get("top5_win_strike_rate")) >= MIN_TOP5_IMPROVEMENT,
         "replay_roughie_within_tolerance": _float(replay_improvement.get("roughie_win_strike_rate")) >= -MAX_ROUGHIE_DEGRADATION,
     }
+    required_sim = ("overall_accuracy", "top1_win_strike_rate", "top4_winner_coverage_rate", "top5_winner_coverage_rate", "each_way_strike_rate", "roughie_strike_rate")
+    required_replay = ("top1_win_strike_rate", "top4_win_strike_rate", "top5_win_strike_rate", "roughie_win_strike_rate")
+    checks["complete_metrics"] = all(simulation_improvement.get(k) is not None for k in required_sim) and all(replay_improvement.get(k) is not None for k in required_replay) and sensitivity.get("prediction_stability_index") is not None
     passed = all(checks.values())
-    consecutive_passes = _recent_shadow_passes() + 1 if passed else 0
+    consecutive_passes = _recent_shadow_passes(active_version, candidate_weights) + 1 if passed else 0
     live_authorised = (
         passed
         and consecutive_passes >= REQUIRED_SHADOW_PASSES
@@ -326,19 +334,21 @@ def run_promotion_cycle(
             save_result=True,
             include_selections=False,
         )
-        gate = _gate(dataset, simulation, replay)
-        # New-factor readiness: cannot promote from an old 13-factor historical sample.
-        try:
-            readiness = fetch_one("""SELECT COUNT(*) FILTER (WHERE actual_position IS NOT NULL AND class_change_score IS NOT NULL AND form_trend_score IS NOT NULL AND spell_prep_score IS NOT NULL AND model_version LIKE '2.23.0%%') AS scored_completed_rows FROM rrt_runner_factor_snapshots""") or {}
-            new_factor_ready = _int(readiness.get("scored_completed_rows")) >= MIN_COMPLETED_RUNNERS
-        except Exception:
-            new_factor_ready = False
-        gate["checks"]["sixteen_factor_completed_runner_readiness"] = new_factor_ready
-        gate["passed"] = bool(gate["passed"] and new_factor_ready)
+        strict = needs_new_factors(active_weights, candidate_weights)
+        sd = simulation.get("dataset") or {}
+        rd = replay.get("dataset") or {}
+        evaluation_dataset = dict(dataset)
+        evaluation_dataset["native_completed_races"] = min(_int(sd.get("race_count")), _int(rd.get("race_count")))
+        evaluation_dataset["completed_runner_rows"] = min(_int(sd.get("completed_runner_rows")), _int(rd.get("runner_count")))
+        gate = _gate(evaluation_dataset, simulation, replay, active.get("model_version"), candidate_weights)
+        gate["checks"]["sixteen_factor_completed_runner_readiness"] = (not strict or (sd.get("strict_new_factors") is True and rd.get("strict_new_factors") is True and evaluation_dataset["native_completed_races"] >= MIN_NATIVE_RACES and evaluation_dataset["completed_runner_rows"] >= MIN_COMPLETED_RUNNERS))
+        gate["passed"] = all(gate["checks"].values())
         if not gate["passed"]:
             gate["live_promotion_authorised"] = False
+            gate["consecutive_shadow_passes"] = 0
             gate["decision"] = "Controller-Off" if PROMOTION_MODE == "off" else "Rejected"
-
+        # All factors use the same automatic promotion mode and evidence gates.
+        gate["new_factor_live_enabled"] = PROMOTION_MODE == "live"
 
         _save_candidate(candidate_id, cycle_id, active, candidate_weights, simulation, replay, gate)
 

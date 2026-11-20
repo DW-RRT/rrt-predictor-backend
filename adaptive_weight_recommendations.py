@@ -47,7 +47,9 @@ def _to_float(value: Any, default: float = 0.0) -> float:
 def _suggest_weight_change(factor: Dict[str, Any], dataset_confidence: str) -> Dict[str, Any]:
     key = factor.get("factor"); label = factor.get("label"); current_weight = _active_model_weights().get(str(key), 0.0)
     combined = _to_float(factor.get("combined_predictive_score")); winner_gap = _to_float(factor.get("winner_gap")); place_gap = _to_float(factor.get("place_gap")); sample_confidence = factor.get("confidence")
-    if dataset_confidence in ["Low", "Early"] or sample_confidence == "Low":
+    if key in {"class_change", "form_trend", "spell_prep"} and (_to_float(factor.get("runner_count")) < 8000 or _to_float(factor.get("winner_count")) < 1000):
+        recommended_weight = current_weight; direction = "Hold"; priority = "Low"; reason = "New factor requires at least 8000 scored completed runners and 1000 winners before recommendation."
+    elif dataset_confidence in ["Low", "Early"] or sample_confidence == "Low":
         recommended_weight = current_weight; direction = "Hold"; priority = "Low"; reason = "Dataset is not mature enough for a reliable weight change."
     elif combined >= 0.18 and winner_gap > 5 and place_gap > 3:
         recommended_weight = current_weight + 2.0; direction = "Increase"; priority = "High"; reason = f"{label} has a strong positive relationship to both winners and placegetters."
