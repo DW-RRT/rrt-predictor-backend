@@ -2064,7 +2064,7 @@ def get_learning_recommendations() -> Dict[str, Any]:
             "speed_calibration": speed_calibration,
             "safety_note": (
                 f"This v{REPORT_VERSION} report reflects the active PostgreSQL production "
-                f"weight set, including Normalised Speed at 10%. Promotion Controller "
+                f"weight set, including the active Normalised Speed weight. Promotion Controller "
                 f"mode is {promotion_status.get('promotion_mode')}. Recommendations "
                 "do not directly change production weights; only an authorised "
                 "Promotion Controller decision can apply a candidate."
@@ -2289,7 +2289,7 @@ def generate_learning_report_html() -> str:
         '<h2>Evidence-Based Factor Analysis</h2>',
         '<div class="note">This section compares completed runner factor scores against actual results. <strong>Current Automated Factor %</strong> is the active PostgreSQL production weight currently used by the automated prediction model. Production weights can change only through an authorised Promotion Controller decision.</div>',
         '<h3>Factor Effectiveness Ranking</h3>',
-        _html_table(['Rank','Factor','Current Automated Factor %','Winner Gap','Place Gap','Win Corr','Place Corr','Signal','Confidence','Recommendation'], [[i.get('predictive_rank'),i.get('label'),next((r.get('current_weight') for r in ((report.get('weight_recommendations') or {}).get('recommendations') or []) if r.get('factor') == i.get('factor')), ''),i.get('winner_gap'),i.get('place_gap'),i.get('win_correlation'),i.get('place_correlation'),i.get('signal_strength'),i.get('confidence'),(i.get('recommendation') or {}).get('direction')] for i in ((report.get('factor_effectiveness') or {}).get('factors') or [])[:13]]),
+        _html_table(['Rank','Factor','Current Automated Factor %','Winner Gap','Place Gap','Win Corr','Place Corr','Signal','Confidence','Recommendation'], [[i.get('predictive_rank'),i.get('label'),next((r.get('current_weight') for r in ((report.get('weight_recommendations') or {}).get('recommendations') or []) if r.get('factor') == i.get('factor')), ''),i.get('winner_gap'),i.get('place_gap'),i.get('win_correlation'),i.get('place_correlation'),i.get('signal_strength'),i.get('confidence'),(i.get('recommendation') or {}).get('direction')] for i in ((report.get('factor_effectiveness') or {}).get('factors') or [])]),
         '<h2>Priority Action Plan</h2>', _html_table(['Priority','Action','Reason','Next Step'], [[i.get('priority'),i.get('action'),i.get('reason'),i.get('next_step')] for i in report.get('priority_action_plan') or []]),
         '<h2>Strongest Tracks*</h2><div class="note">Track tables require at least 3 recorded RRT prediction meetings per track.</div>', _html_table(['Track','Meetings','Races','Accuracy','RRT v Race Data AI'], [[i.get('track'),i.get('meeting_count'),i.get('race_count'),_pct(i.get('avg_overall_accuracy')),_pct(i.get('avg_rrt_vs_pf_ai_gap'))] for i in (tracks.get('strong_tracks') or [])[:10]]),
         '<h2>Weakest Tracks*</h2>', _html_table(['Track','Meetings','Races','Accuracy','RRT v Race Data AI'], [[i.get('track'),i.get('meeting_count'),i.get('race_count'),_pct(i.get('avg_overall_accuracy')),_pct(i.get('avg_rrt_vs_pf_ai_gap'))] for i in (tracks.get('review_tracks') or [])[:10]]),
@@ -2312,7 +2312,7 @@ def generate_learning_report_html() -> str:
         '<h3>Model Health</h3>',
         _html_table(['Metric','Value'], [['Readiness Score', ((report.get('model_health') or {}).get('readiness') or {}).get('score')], ['Dataset Maturity', ((report.get('model_health') or {}).get('readiness') or {}).get('maturity')], ['Next Action', (report.get('model_health') or {}).get('recommended_next_action')]]),
         '<h2>Freshness / First-Up Analysis</h2>',
-        '<div class="note">Analysis-only evidence. Freshness / first-up information is currently monitored at 0% production weight and cannot directly alter production predictions.</div>',
+        '<div class="note">Legacy freshness audit (analysis only). The separate spell_prep factor is governed by the active weight set.</div>',
         _html_table(['Metric','Value'], _analysis_metric_rows(report.get('freshness_first_up') or {})),
         '<h2>Track Condition Audit</h2>',
         '<div class="note">Audit of the existing Track Condition factor against completed runner outcomes. This section does not alter the current Track Condition production weight.</div>',
@@ -2422,7 +2422,7 @@ def generate_learning_report_pdf_bytes() -> bytes:
     weight_recommendations = report.get("weight_recommendations") or {}
     current_factor_weights = {i.get('factor'): i.get('current_weight') for i in (weight_recommendations.get('recommendations') or [])}
     story.append(Paragraph("Factor Effectiveness Ranking", styles["RRTHeading"]))
-    story.append(t(["Rank","Factor","Current Automated Factor %","Win Gap","Place Gap","Win Corr","Place Corr","Signal","Conf"], [[i.get('predictive_rank'),i.get('label'),current_factor_weights.get(i.get('factor'), ''),i.get('winner_gap'),i.get('place_gap'),i.get('win_correlation'),i.get('place_correlation'),i.get('signal_strength'),i.get('confidence')] for i in (factor_effectiveness.get('factors') or [])[:13]], [0.8*cm,2.6*cm,2.3*cm,1.6*cm,1.6*cm,1.6*cm,1.6*cm,1.8*cm,1.5*cm]))
+    story.append(t(["Rank","Factor","Current Automated Factor %","Win Gap","Place Gap","Win Corr","Place Corr","Signal","Conf"], [[i.get('predictive_rank'),i.get('label'),current_factor_weights.get(i.get('factor'), ''),i.get('winner_gap'),i.get('place_gap'),i.get('win_correlation'),i.get('place_correlation'),i.get('signal_strength'),i.get('confidence')] for i in (factor_effectiveness.get('factors') or [])], [0.8*cm,2.6*cm,2.3*cm,1.6*cm,1.6*cm,1.6*cm,1.6*cm,1.8*cm,1.5*cm]))
     story.append(Paragraph("Priority Action Plan", styles["RRTHeading"])); story.append(t(["Priority","Action","Reason","Next Step"], [[i.get('priority'),i.get('action'),i.get('reason'),i.get('next_step')] for i in report.get('priority_action_plan') or []], [2.2*cm,3.8*cm,5*cm,5.6*cm]))
     story.append(Paragraph("Strongest Tracks*", styles["RRTHeading"])); story.append(t(["Track","Meetings","Races","Accuracy","RRT v Race Data AI"], [[i.get('track'),i.get('meeting_count'),i.get('race_count'),_pct(i.get('avg_overall_accuracy')),_pct(i.get('avg_rrt_vs_pf_ai_gap'))] for i in (tracks.get('strong_tracks') or [])[:10]]))
     story.append(Paragraph("Weakest Tracks*", styles["RRTHeading"])); story.append(t(["Track","Meetings","Races","Accuracy","RRT v Race Data AI"], [[i.get('track'),i.get('meeting_count'),i.get('race_count'),_pct(i.get('avg_overall_accuracy')),_pct(i.get('avg_rrt_vs_pf_ai_gap'))] for i in (tracks.get('review_tracks') or [])[:10]]))

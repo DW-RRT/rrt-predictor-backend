@@ -1350,7 +1350,7 @@ def update_runner_factor_results_from_results(
 
         factor_rows = fetch_all(
             """
-            SELECT id, runner_key, race_number, runner_id, tab_number, runner_name
+            SELECT id, runner_key, race_number, runner_id, tab_number, runner_name, actual_position
             FROM rrt_runner_factor_snapshots
             WHERE meeting_id = %s
               AND model_version = %s;
@@ -1395,6 +1395,9 @@ def update_runner_factor_results_from_results(
                     matched_result = runner
                     break
 
+                if row_runner_id and row_runner_id != "0" and result_runner_id and result_runner_id != "0":
+                    continue
+
                 if row_tab and result_tab == row_tab:
                     matched_result = runner
                     break
@@ -1407,6 +1410,8 @@ def update_runner_factor_results_from_results(
                 continue
 
             actual_position = matched_result.get("position")
+            if not isinstance(actual_position, int) or actual_position <= 0:
+                continue
             actual_price = matched_result.get("price")
             hit_win = actual_position == 1
             hit_place = actual_position in [1, 2, 3] if actual_position is not None else False
@@ -1870,7 +1875,10 @@ def get_factor_capture_summary() -> Dict[str, Any]:
                 ROUND(AVG(barrier_score), 2) AS avg_barrier_score,
                 ROUND(AVG(weight_score), 2) AS avg_weight_score,
                 ROUND(AVG(market_score), 2) AS avg_market_score,
-                ROUND(AVG(speed_score), 2) AS avg_speed_score
+                ROUND(AVG(speed_score), 2) AS avg_speed_score,
+                ROUND(AVG(class_change_score), 2) AS avg_class_change_score,
+                ROUND(AVG(form_trend_score), 2) AS avg_form_trend_score,
+                ROUND(AVG(spell_prep_score), 2) AS avg_spell_prep_score
             FROM rrt_runner_factor_snapshots;
             """
         ) or {}
@@ -1934,45 +1942,53 @@ def get_factor_capture_summary() -> Dict[str, Any]:
 # ---------------------------------------------------------------------
 
 
-def get_pending_prediction_snapshots_for_results(
-    limit: int = 25,
-) -> Dict[str, Any]:
+def ensure_results_retry_table():
+    execute_sql("""CREATE TABLE IF NOT EXISTS rrt_results_retry (
+        meeting_id BIGINT NOT NULL, model_version TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, next_attempt TIMESTAMPTZ NOT NULL,
+        status TEXT NOT NULL, PRIMARY KEY(meeting_id, model_version));""")
+
+
+def record_results_retry(meeting_id, model_version, status):
+    execute_sql("""INSERT INTO rrt_results_retry(meeting_id,model_version,attempts,next_attempt,status)
+        VALUES(%s,%s,1,NOW()+INTERVAL '6 hours',%s)
+        ON CONFLICT(meeting_id,model_version) DO UPDATE SET
+        attempts=rrt_results_retry.attempts+1,
+        next_attempt=NOW()+LEAST(168,6*POWER(2,LEAST(rrt_results_retry.attempts,5)))*INTERVAL '1 hour',
+        status=EXCLUDED.status;""", (meeting_id,model_version,status))
+
+
+def get_pending_prediction_snapshots_for_results(limit: int = 25) -> Dict[str, Any]:
     try:
-        rows = fetch_all(
-            """
-            SELECT
-                p.meeting_id,
-                p.model_version,
-                p.track,
-                p.meeting_date,
-                p.created_at AS prediction_created_at
-            FROM rrt_prediction_snapshots p
-            LEFT JOIN rrt_performance_snapshots perf
-              ON perf.meeting_id = p.meeting_id
-             AND perf.model_version = p.model_version
-            WHERE perf.id IS NULL
-            ORDER BY p.meeting_date DESC NULLS LAST, p.created_at DESC
-            LIMIT %s;
-            """,
-            (limit,),
-        )
-
-        return {
-            "success": True,
-            "provider": "PostgreSQL",
-            "processor_version": "2.13.0",
-            "pending_count": len(rows),
-            "pending_predictions": rows,
-        }
-
+        ensure_results_retry_table()
+        rows = fetch_all("""
+            WITH pending AS (
+                SELECT p.meeting_id,p.model_version,p.track,p.meeting_date,
+                       p.created_at AS prediction_created_at,FALSE AS factor_only
+                FROM rrt_prediction_snapshots p
+                WHERE NOT EXISTS (SELECT 1 FROM rrt_performance_snapshots perf
+                    WHERE perf.meeting_id=p.meeting_id AND perf.model_version=p.model_version)
+                UNION ALL
+                SELECT f.meeting_id,f.model_version,MAX(f.track),MAX(f.meeting_date),
+                       MIN(f.created_at),TRUE
+                FROM rrt_runner_factor_snapshots f
+                WHERE f.model_version='2.23.0' AND f.meeting_date IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM rrt_prediction_snapshots p
+                    WHERE p.meeting_id=f.meeting_id AND p.model_version=f.model_version)
+                GROUP BY f.meeting_id,f.model_version
+                HAVING COUNT(*) FILTER (WHERE f.actual_position IS NULL)>0
+            )
+            SELECT p.* FROM pending p LEFT JOIN rrt_results_retry r
+              ON r.meeting_id=p.meeting_id AND r.model_version=p.model_version
+            WHERE p.meeting_date < (NOW() AT TIME ZONE 'Australia/Sydney')::date
+              AND (r.next_attempt IS NULL OR r.next_attempt<=NOW())
+              AND (NOT p.factor_only OR COALESCE(r.status,'') <> 'factor_recovered')
+            ORDER BY p.meeting_date DESC NULLS LAST,p.prediction_created_at DESC LIMIT %s;
+            """, (max(1,min(int(limit),100)),))
+        return {"success":True,"provider":"PostgreSQL","processor_version":"2.23.0",
+                "pending_count":len(rows),"pending_predictions":rows}
     except Exception as error:
-        return {
-            "success": False,
-            "provider": "PostgreSQL",
-            "processor_version": "2.13.0",
-            "message": "Failed to load pending prediction snapshots for automatic results processing.",
-            "error": str(error),
-        }
+        return {"success":False,"message":"Failed to load pending meetings.","error":str(error)}
 
 
 def get_results_processor_summary() -> Dict[str, Any]:

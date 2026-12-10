@@ -26,15 +26,17 @@ def make_request(endpoint: str, params: Optional[Dict[str, Any]] = None) -> Dict
 
     url = f"{PUNTING_FORM_BASE_URL}{endpoint}"
 
-    response = requests.get(
-        url,
-        params=request_params,
-        headers={"accept": "application/json"},
-        timeout=30,
-    )
-
-    response.raise_for_status()
-    return response.json()
+    try:
+        response = requests.get(url, params=request_params,
+                                headers={"accept": "application/json"}, timeout=30)
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as error:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        raise RuntimeError(f"Punting Form {endpoint}: HTTP {status}" if status is not None
+                           else f"Punting Form {endpoint}: {type(error).__name__}") from None
+    except ValueError:
+        raise RuntimeError(f"Punting Form {endpoint}: invalid JSON response") from None
 
 
 def get_meetings_list(

@@ -62,6 +62,7 @@ from database_manager import (
     get_factor_capture_summary,
     load_prediction_snapshot as load_prediction_snapshot_from_postgres,
     get_pending_prediction_snapshots_for_results,
+    record_results_retry,
     get_results_processor_summary,
     save_speed_ratings_from_results,
     backfill_speed_ratings_from_saved_results,
@@ -2693,11 +2694,15 @@ def _backfill_trifecta_result_history(limit: int = 100) -> Dict[str, Any]:
 def _process_single_meeting_results(
     meeting_id: int,
     model_version: Optional[str] = None,
+    factor_only: bool = False,
 ) -> Dict[str, Any]:
-    prediction_snapshot = PREDICTION_HISTORY.get(str(meeting_id))
+    prediction_snapshot = None if factor_only else PREDICTION_HISTORY.get(str(meeting_id))
     prediction_source = "memory"
 
-    if not prediction_snapshot:
+    if factor_only:
+        prediction_snapshot = {"meeting_id": meeting_id, "model_version": model_version}
+        prediction_source = "factor_only"
+    elif not prediction_snapshot or prediction_snapshot.get("model_version") != model_version:
         requested_model_version = str(model_version or "2.23.0")
         postgres_prediction = load_prediction_snapshot_from_postgres(
             meeting_id=meeting_id,
@@ -2750,12 +2755,28 @@ def _process_single_meeting_results(
             "race_count": len(races),
         }
 
+    if str(simplified_results.get("meeting_id")) != str(meeting_id):
+        return {"success":False,"status":"meeting_id_mismatch"}
+    expected = fetch_all("""SELECT DISTINCT race_number FROM rrt_runner_factor_snapshots
+        WHERE meeting_id=%s AND model_version=%s""", (meeting_id,model_version))
+    expected_races = {str(r["race_number"]) for r in expected if r.get("race_number") is not None}
+    completed_numbers = {str(r.get("race_number")) for r in completed_races}
+    if expected_races - completed_numbers or len(completed_races) != len(races) or (not factor_only and int(prediction_snapshot.get("eligible_race_count") or 0) > len(completed_races)):
+        return {"success":False,"status":"results_not_complete","message":"Awaiting all captured races."}
+
     results_postgres_save = save_results_snapshot_to_postgres(simplified_results)
     speed_rating_update = save_speed_ratings_from_results(simplified_results)
     factor_result_update = update_runner_factor_results_from_results(
         prediction_snapshot=prediction_snapshot,
         results_snapshot=simplified_results,
     )
+
+    if not all(x.get("success") for x in (results_postgres_save,speed_rating_update,factor_result_update)):
+        return {"success":False,"status":"database_save_failed","message":"Results, speed or factor persistence failed."}
+    if factor_only:
+        if not factor_result_update.get("updated_count"):
+            return {"success":False,"status":"factor_match_missing"}
+        return {"success":True,"prediction_snapshot_source":"factor_only","factor_results_updated":factor_result_update}
 
     performance_response = _compare_prediction_to_results(
         prediction_snapshot=prediction_snapshot,
@@ -2774,6 +2795,9 @@ def _process_single_meeting_results(
             ),
         }
 
+    if performance_response.get("success") and not performance_response["postgres_history"]["performance_saved"].get("success"):
+        return {"success":False,"status":"performance_save_failed"}
+
     return performance_response
 
 
@@ -2786,7 +2810,7 @@ def run_results_processor_once(
         return {
             "success": False,
             "provider": "RRT Predictor",
-            "processor_version": "2.13.0",
+            "processor_version": "2.23.0",
             "message": "Unable to load pending predictions.",
             "pending_response": pending_response,
         }
@@ -2809,8 +2833,10 @@ def run_results_processor_once(
             result = _process_single_meeting_results(
                 meeting_id=int(meeting_id),
                 model_version=item.get("model_version"),
+                factor_only=bool(item.get("factor_only")),
             )
         except Exception as error:
+            record_results_retry(meeting_id,item.get("model_version"),"meeting_processing_error")
             failed.append({
                 "meeting_id": meeting_id,
                 "track": item.get("track"),
@@ -2822,6 +2848,8 @@ def run_results_processor_once(
             continue
 
         if result.get("success"):
+            if item.get("factor_only"):
+                record_results_retry(meeting_id,item.get("model_version"),"factor_recovered")
             processed.append({
                 "meeting_id": meeting_id,
                 "track": result.get("track") or item.get("track"),
@@ -2831,6 +2859,7 @@ def run_results_processor_once(
             })
         else:
             status = result.get("status") or "failed"
+            record_results_retry(meeting_id,item.get("model_version"),status)
 
             if status in ["results_not_ready", "results_not_complete", "prediction_missing"]:
                 skipped.append({
@@ -2855,7 +2884,7 @@ def run_results_processor_once(
     return {
         "success": True,
         "provider": "RRT Predictor",
-        "processor_version": "2.13.0",
+        "processor_version": "2.23.0",
         "run_at": datetime.utcnow().isoformat() + "Z",
         "limit": limit,
         "pending_count": pending_response.get("pending_count"),
@@ -2999,7 +3028,7 @@ def api_results_processor_status():
     return {
         "success": True,
         "provider": "RRT Predictor",
-        "processor_version": "2.13.0",
+        "processor_version": "2.23.0",
         "state": AUTO_RESULTS_PROCESSOR_STATE,
         "adaptive_control": AUTO_ADAPTIVE_CONTROL_STATE,
         "promotion_status": get_promotion_status(),
