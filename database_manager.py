@@ -1,4 +1,4 @@
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import json
 
 from database import execute_sql, fetch_all, fetch_one, postgres_status
@@ -765,7 +765,7 @@ def save_prediction_snapshot(prediction_snapshot: Dict[str, Any]) -> Dict[str, A
                 runner_count,
                 prediction_json
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
             ON CONFLICT (meeting_id, model_version)
             DO UPDATE SET
                 prediction_type = EXCLUDED.prediction_type,
@@ -975,7 +975,7 @@ def save_performance_snapshot(performance_snapshot: Dict[str, Any]) -> Dict[str,
                 trifecta_strike_rate,
                 performance_json
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
             ON CONFLICT (meeting_id, model_version)
             DO UPDATE SET
                 track = EXCLUDED.track,
