@@ -1963,6 +1963,231 @@ def _learning_weight_recommendations_from_factor_report(
         }
 
 
+# Dataset coverage is a reporting-only audit of stored, completed runner assessments.
+# The original performance summary is deliberately left unchanged: it counts
+# meeting-level performance snapshots, not the runner-factor population.
+_COVERAGE_NAME_PLACEHOLDERS = (
+    "'', 'N/A', 'NA', 'UNKNOWN', 'NONE', 'NULL', '-', '0', "
+    "'NOT AVAILABLE', 'UNAVAILABLE', 'TBA', 'NIL', 'NAN'"
+)
+
+
+def _coverage_name_sql(expression: str) -> str:
+    normalized = f"UPPER(TRIM(REGEXP_REPLACE(COALESCE({expression}, ''), '[[:space:]]+', ' ', 'g')))"
+    return f"CASE WHEN {normalized} NOT IN ({_COVERAGE_NAME_PLACEHOLDERS}) THEN {normalized} END"
+
+
+def _coverage_provider_id_sql(snake_case: str, camel_case: str) -> str:
+    # IDs are optional in older captured JSON. Do not cast malformed values.
+    def valid(key: str) -> str:
+        value = f"TRIM(factor_json->>'{key}')"
+        return f"CASE WHEN {value} ~ '^[0-9]*[1-9][0-9]*$' THEN LTRIM({value}, '0') END"
+    return f"COALESCE({valid(snake_case)}, {valid(camel_case)})"
+
+
+def _learning_dataset_coverage_sql() -> str:
+    horse_name = _coverage_name_sql("runner_name")
+    fallback_horse_name = _coverage_name_sql("factor_json->>'horse_name'")
+    fallback_runner_name = _coverage_name_sql("factor_json->>'runner'")
+    trainer_name = _coverage_name_sql("factor_json->>'trainer'")
+    jockey_name = _coverage_name_sql("factor_json->>'jockey'")
+    trainer_id = _coverage_provider_id_sql("trainer_id", "trainerId")
+    jockey_id = _coverage_provider_id_sql("jockey_id", "jockeyId")
+
+    # A name-only row can share a known ID if that name maps uniquely to it.
+    # If multiple IDs share a name, leave the name-only identity unresolved
+    # rather than invent an additional person or merge known individuals.
+    def identity(entity: str) -> str:
+        return f"""CASE
+            WHEN c.{entity}_id IS NOT NULL THEN 'ID:' || c.{entity}_id
+            WHEN {entity}_map.id_count = 1 THEN 'ID:' || {entity}_map.known_id
+            WHEN {entity}_map.id_count IS NULL AND c.{entity}_name IS NOT NULL
+                THEN 'NAME:' || c.{entity}_name
+            ELSE NULL END AS {entity}_key"""
+
+    return f"""
+        WITH captured AS (
+            SELECT
+                id, meeting_id, meeting_date, track, race_id, race_number,
+                CASE WHEN tab_number > 0 THEN tab_number END AS tab_number,
+                CASE WHEN runner_id > 0 THEN CAST(runner_id AS TEXT) END AS horse_id,
+                COALESCE({horse_name}, {fallback_horse_name}, {fallback_runner_name}) AS horse_name,
+                {trainer_id} AS trainer_id,
+                {trainer_name} AS trainer_name,
+                {jockey_id} AS jockey_id,
+                {jockey_name} AS jockey_name,
+                updated_at, created_at
+            FROM rrt_runner_factor_snapshots
+            WHERE actual_position IS NOT NULL
+        ),
+        race_numbers AS (
+            SELECT meeting_id, race_id, MIN(race_number) AS race_number
+            FROM captured
+            WHERE race_id > 0 AND race_number > 0
+            GROUP BY meeting_id, race_id
+            HAVING COUNT(DISTINCT race_number) = 1
+        ),
+        race_resolved AS (
+            SELECT c.*,
+                CASE
+                    WHEN c.race_number > 0 THEN 'N:' || CAST(c.race_number AS TEXT)
+                    WHEN r.race_number IS NOT NULL THEN 'N:' || CAST(r.race_number AS TEXT)
+                    WHEN c.race_id > 0 THEN 'I:' || CAST(c.race_id AS TEXT)
+                END AS race_key
+            FROM captured c
+            LEFT JOIN race_numbers r ON r.meeting_id = c.meeting_id AND r.race_id = c.race_id
+        ),
+        horse_map AS (
+            SELECT horse_name, COUNT(DISTINCT horse_id) AS id_count, MIN(horse_id) AS known_id
+            FROM race_resolved WHERE horse_name IS NOT NULL AND horse_id IS NOT NULL
+            GROUP BY horse_name
+        ),
+        trainer_map AS (
+            SELECT trainer_name, COUNT(DISTINCT trainer_id) AS id_count, MIN(trainer_id) AS known_id
+            FROM race_resolved WHERE trainer_name IS NOT NULL AND trainer_id IS NOT NULL
+            GROUP BY trainer_name
+        ),
+        jockey_map AS (
+            SELECT jockey_name, COUNT(DISTINCT jockey_id) AS id_count, MIN(jockey_id) AS known_id
+            FROM race_resolved WHERE jockey_name IS NOT NULL AND jockey_id IS NOT NULL
+            GROUP BY jockey_name
+        ),
+        identified AS (
+            SELECT c.*, {identity("horse")}, {identity("trainer")}, {identity("jockey")}
+            FROM race_resolved c
+            LEFT JOIN horse_map ON horse_map.horse_name = c.horse_name
+            LEFT JOIN trainer_map ON trainer_map.trainer_name = c.trainer_name
+            LEFT JOIN jockey_map ON jockey_map.jockey_name = c.jockey_name
+            WHERE c.race_key IS NOT NULL
+        ),
+        start_tabs AS (
+            SELECT meeting_id, race_key, horse_key, MIN(tab_number) AS tab_number
+            FROM identified
+            WHERE horse_key IS NOT NULL AND tab_number IS NOT NULL
+            GROUP BY meeting_id, race_key, horse_key
+            HAVING COUNT(DISTINCT tab_number) = 1
+        ),
+        start_keys AS (
+            SELECT i.*,
+                COALESCE('TAB:' || CAST(COALESCE(i.tab_number, t.tab_number) AS TEXT),
+                         'HORSE:' || i.horse_key) AS start_key
+            FROM identified i
+            LEFT JOIN start_tabs t ON t.meeting_id = i.meeting_id
+                AND t.race_key = i.race_key AND t.horse_key = i.horse_key
+        ),
+        ranked_starts AS (
+            SELECT *,
+                ROW_NUMBER() OVER (
+                    PARTITION BY meeting_id, race_key, start_key
+                    ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+                ) AS snapshot_rank,
+                FIRST_VALUE(horse_key) OVER (
+                    PARTITION BY meeting_id, race_key, start_key
+                    ORDER BY (horse_key IS NULL), updated_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+                ) AS known_horse_key,
+                FIRST_VALUE(trainer_key) OVER (
+                    PARTITION BY meeting_id, race_key, start_key
+                    ORDER BY (trainer_key IS NULL), updated_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+                ) AS known_trainer_key,
+                FIRST_VALUE(jockey_key) OVER (
+                    PARTITION BY meeting_id, race_key, start_key
+                    ORDER BY (jockey_key IS NULL), updated_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+                ) AS known_jockey_key
+            FROM start_keys
+            WHERE start_key IS NOT NULL
+        ),
+        distinct_starts AS (
+            SELECT meeting_id, meeting_date, track, race_key,
+                known_horse_key AS horse_key, known_trainer_key AS trainer_key,
+                known_jockey_key AS jockey_key
+            FROM ranked_starts WHERE snapshot_rank = 1
+        ),
+        race_totals AS (
+            SELECT COUNT(*) AS race_count
+            FROM (SELECT DISTINCT meeting_id, race_key FROM distinct_starts) races
+        )
+        SELECT
+            COUNT(DISTINCT meeting_id) AS meeting_count,
+            (SELECT race_count FROM race_totals) AS race_count,
+            COUNT(DISTINCT NULLIF(TRIM(track), '')) AS track_count,
+            COUNT(DISTINCT meeting_date) AS date_count,
+            COUNT(*) AS horse_assessment_count,
+            COUNT(DISTINCT horse_key) AS unique_horse_count,
+            COUNT(DISTINCT trainer_key) AS unique_trainer_count,
+            COUNT(DISTINCT jockey_key) AS unique_jockey_count,
+            COUNT(*) - COUNT(horse_key) AS unidentified_horse_starts,
+            COUNT(*) - COUNT(trainer_key) AS unidentified_trainer_starts,
+            COUNT(*) - COUNT(jockey_key) AS unidentified_jockey_starts,
+            (SELECT COUNT(*) FROM race_resolved WHERE race_key IS NULL) AS unresolved_race_rows,
+            (SELECT COUNT(*) FROM start_keys WHERE start_key IS NULL) AS unresolved_start_rows
+        FROM distinct_starts;
+    """
+
+
+def _learning_dataset_coverage() -> Dict[str, Any]:
+    """One read-only aggregate; a failed audit must not break the Learning Report."""
+    try:
+        coverage = fetch_one(_learning_dataset_coverage_sql())
+        if not coverage or "horse_assessment_count" not in coverage:
+            return {"success": False, "scope": "completed_runner_factor_starts"}
+        return {
+            "success": True,
+            "scope": "completed_runner_factor_starts",
+            **coverage,
+        }
+    except Exception:
+        return {"success": False, "scope": "completed_runner_factor_starts"}
+
+
+def _coverage_count(value: Any) -> str:
+    return f"{int(value):,}" if value is not None else "Unavailable"
+
+
+def _dataset_coverage_items(coverage: Dict[str, Any]) -> List[Any]:
+    return [
+        ("Meetings", _coverage_count(coverage.get("meeting_count"))),
+        ("Races", _coverage_count(coverage.get("race_count"))),
+        ("Tracks", _coverage_count(coverage.get("track_count"))),
+        ("Dates", _coverage_count(coverage.get("date_count"))),
+        ("Horse Assessments", _coverage_count(coverage.get("horse_assessment_count"))),
+        ("Unique Horses", _coverage_count(coverage.get("unique_horse_count"))),
+        ("Unique Trainers", _coverage_count(coverage.get("unique_trainer_count"))),
+        ("Unique Jockeys", _coverage_count(coverage.get("unique_jockey_count"))),
+    ]
+
+
+def _dataset_coverage_note(coverage: Dict[str, Any]) -> str:
+    if not coverage.get("success"):
+        return "Completed runner-factor coverage is temporarily unavailable; existing performance results are unaffected."
+    note = (
+        "Completed runner-factor assessments only; each horse/race is counted once across model versions. "
+        "Unique identities use recorded IDs where available, otherwise normalised names; "
+        "missing or ambiguous identities are excluded. Counts may differ from archived performance."
+    )
+    missing = [
+        ("horse", coverage.get("unidentified_horse_starts")),
+        ("trainer", coverage.get("unidentified_trainer_starts")),
+        ("jockey", coverage.get("unidentified_jockey_starts")),
+    ]
+    if any(_to_int(value) for _, value in missing):
+        note += " Starts with unidentified entities: " + ", ".join(
+            f"{label} {_coverage_count(value)}" for label, value in missing
+        ) + "."
+    excluded = _to_int(coverage.get("unresolved_race_rows")) + _to_int(coverage.get("unresolved_start_rows"))
+    if excluded:
+        note += f" {_coverage_count(excluded)} snapshot rows excluded because a race or start could not be identified."
+    return note
+
+
+def _performance_population_note(dataset: Dict[str, Any]) -> str:
+    return (
+        f"Archived performance: {_coverage_count(dataset.get('meeting_count'))} meeting records, "
+        f"{_coverage_count(dataset.get('race_count'))} race records, "
+        f"{_coverage_count(dataset.get('unique_tracks'))} tracks, "
+        f"{_coverage_count(dataset.get('unique_dates'))} dates."
+    )
+
+
 def get_learning_recommendations() -> Dict[str, Any]:
     try:
         from promotion_engine import get_promotion_status
@@ -2028,6 +2253,7 @@ def get_learning_recommendations() -> Dict[str, Any]:
                 ),
             },
             "dataset": base.get("summary"),
+            "dataset_coverage": _learning_dataset_coverage(),
             "head_to_head": base.get("head_to_head"),
             "strengths": _learning_strengths(base, tracks, dates),
             "weaknesses": _learning_weaknesses(base, tracks, dates),
@@ -2087,13 +2313,7 @@ def _html_table(headers: List[str], rows: List[List[Any]]) -> str:
     return "<table><thead><tr>" + th + "</tr></thead><tbody>" + "".join(trs) + "</tbody></table>"
 
 
-def _html_audit_panels(dataset: Dict[str, Any]) -> str:
-    coverage = [
-        ("Meetings", dataset.get("meeting_count")),
-        ("Races", dataset.get("race_count")),
-        ("Tracks", dataset.get("unique_tracks")),
-        ("Dates", dataset.get("unique_dates")),
-    ]
+def _html_audit_panels(dataset: Dict[str, Any], coverage: Dict[str, Any]) -> str:
     performance = [
         ("Overall", _pct(dataset.get("avg_overall_accuracy"))),
         ("Top Win", _pct(dataset.get("avg_top_win_strike_rate"))),
@@ -2104,14 +2324,22 @@ def _html_audit_panels(dataset: Dict[str, Any]) -> str:
         ("Trifecta", _pct(dataset.get("avg_trifecta_strike_rate")) if dataset.get("avg_trifecta_strike_rate") is not None else "Pending"),
         ("RRT Predictor vs Race Data AI", _pct(dataset.get("avg_rrt_vs_pf_ai_gap"))),
     ]
-    def panel(title: str, items: List[Any], css: str) -> str:
+    def panel(title: str, items: List[Any], css: str, note: str) -> str:
         cards = "".join(
             f'<div class="audit-card {css}"><div class="audit-label">{escape(str(label))}</div>'
             f'<div class="audit-value">{escape(str(value if value is not None else ""))}</div></div>'
             for label, value in items
         )
-        return f'<div class="audit-panel"><h3>{escape(title)}</h3><div class="audit-grid">{cards}</div></div>'
-    return '<div class="audit-wrap">' + panel("Dataset Coverage", coverage, "coverage") + panel("Prediction Performance", performance, "performance") + '</div>'
+        return (
+            f'<div class="audit-panel"><h3>{escape(title)}</h3><div class="audit-grid">{cards}</div>'
+            f'<p class="audit-note">{escape(note)}</p></div>'
+        )
+    return (
+        '<div class="audit-wrap">'
+        + panel("Prediction Performance", performance, "performance", _performance_population_note(dataset))
+        + panel("Dataset Coverage", _dataset_coverage_items(coverage), "coverage", _dataset_coverage_note(coverage))
+        + '</div>'
+    )
 
 
 def _html_selection_depth(summary: Dict[str, Any]) -> str:
@@ -2261,12 +2489,12 @@ def generate_learning_report_html() -> str:
         return f'<div class="card"><div class="label">{escape(label)}</div><div class="value">{escape(str(value))}</div></div>'
     html = [
         '<!doctype html><html><head><meta charset="utf-8"><title>RRT Predictor Learning Report</title>',
-        '<style>body{font-family:Arial,Helvetica,sans-serif;margin:32px;color:#1f2933}h1,h2{color:#0f2f57}h2{border-bottom:2px solid #0f2f57;padding-bottom:6px;margin-top:30px}.subtitle{color:#52606d}.badge{display:inline-block;padding:8px 14px;border-radius:6px;background:#e3fcec;color:#014d40;font-weight:bold;margin-right:8px}.warning{background:#fffbea;color:#8d2b0b}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0}.card{border:1px solid #d9e2ec;border-radius:8px;padding:14px;background:#f8fafc}.label{color:#627d98;font-size:12px;text-transform:uppercase}.value{font-size:22px;font-weight:bold;color:#102a43}table{width:100%;border-collapse:collapse;margin:14px 0 22px 0;font-size:13px}th{background:#0f2f57;color:white;text-align:left;padding:8px}td{border:1px solid #d9e2ec;padding:8px;vertical-align:top}tr:nth-child(even){background:#f8fafc}.note{background:#f0f4f8;border-left:5px solid #0f2f57;padding:12px 14px;margin-top:20px}.audit-wrap{display:grid;grid-template-columns:1fr 2fr;gap:14px;margin:14px 0 20px}.audit-panel{border:1px solid #d9e2ec;border-radius:8px;padding:12px;background:#f8fafc}.audit-panel h3{margin:0 0 10px;color:#0f2f57}.audit-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.audit-panel:nth-child(2) .audit-grid{grid-template-columns:repeat(4,1fr)}.audit-card{border-radius:6px;padding:10px;border:1px solid #cbd5e1}.audit-card.coverage{background:#eaf2ff}.audit-card.performance{background:#edf9f0}.audit-label{font-size:11px;color:#52606d;text-transform:uppercase}.audit-value{font-size:19px;font-weight:bold;color:#102a43;margin-top:3px}.depth-table td.num{text-align:right}.depth-table tr.depth1{background:#f4f6f8}.depth-table tr.depth2{background:#edf4fb}.depth-table tr.depth3{background:#dff3e4}.depth-table tr.depth4{background:#fff4d6}.depth-table tr.depth5{background:#fde8e8}.depth-note{background:#eef6ff;border-left:5px solid #2474b5;padding:11px 13px;margin:-8px 0 20px}.footer{margin-top:40px;font-size:12px;color:#627d98;border-top:1px solid #d9e2ec;padding-top:12px}@media(max-width:900px){.audit-wrap{grid-template-columns:1fr}.audit-panel:nth-child(2) .audit-grid{grid-template-columns:repeat(2,1fr)}}@media print{.no-print{display:none}table{page-break-inside:avoid}.audit-wrap{grid-template-columns:1fr 2fr}}</style></head><body>',
+        '<style>body{font-family:Arial,Helvetica,sans-serif;margin:32px;color:#1f2933}h1,h2{color:#0f2f57}h2{border-bottom:2px solid #0f2f57;padding-bottom:6px;margin-top:30px}.subtitle{color:#52606d}.badge{display:inline-block;padding:8px 14px;border-radius:6px;background:#e3fcec;color:#014d40;font-weight:bold;margin-right:8px}.warning{background:#fffbea;color:#8d2b0b}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0}.card{border:1px solid #d9e2ec;border-radius:8px;padding:14px;background:#f8fafc}.label{color:#627d98;font-size:12px;text-transform:uppercase}.value{font-size:22px;font-weight:bold;color:#102a43}table{width:100%;border-collapse:collapse;margin:14px 0 22px 0;font-size:13px}th{background:#0f2f57;color:white;text-align:left;padding:8px}td{border:1px solid #d9e2ec;padding:8px;vertical-align:top}tr:nth-child(even){background:#f8fafc}.note{background:#f0f4f8;border-left:5px solid #0f2f57;padding:12px 14px;margin-top:20px}.audit-wrap{display:grid;grid-template-columns:1fr;gap:12px;margin:14px 0 20px}.audit-panel{border:1px solid #d9e2ec;border-radius:8px;padding:12px;background:#f8fafc}.audit-panel h3{margin:0 0 10px;color:#0f2f57}.audit-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.audit-note{color:#52606d;font-size:11px;line-height:1.35;margin:8px 0 0}.audit-card{border-radius:6px;padding:10px;border:1px solid #cbd5e1}.audit-card.coverage{background:#eaf2ff}.audit-card.performance{background:#edf9f0}.audit-label{font-size:11px;color:#52606d;text-transform:uppercase}.audit-value{font-size:19px;font-weight:bold;color:#102a43;margin-top:3px}.depth-table td.num{text-align:right}.depth-table tr.depth1{background:#f4f6f8}.depth-table tr.depth2{background:#edf4fb}.depth-table tr.depth3{background:#dff3e4}.depth-table tr.depth4{background:#fff4d6}.depth-table tr.depth5{background:#fde8e8}.depth-note{background:#eef6ff;border-left:5px solid #2474b5;padding:11px 13px;margin:-8px 0 20px}.footer{margin-top:40px;font-size:12px;color:#627d98;border-top:1px solid #d9e2ec;padding-top:12px}@media screen and (max-width:650px){.audit-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media print{.no-print{display:none}table{page-break-inside:avoid}.audit-wrap{grid-template-columns:1fr;gap:8px}.audit-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}.audit-panel{padding:8px;break-inside:avoid}.audit-panel h3{margin-bottom:6px}.audit-card{padding:6px}.audit-value{font-size:17px}.audit-note{font-size:10px;margin-top:5px}}</style></head><body>',
         '<div class="no-print"><button onclick="window.print()">Print / Save as PDF</button></div>',
         f'<h1>RRT Predictor Learning Report</h1><p class="subtitle">Version {LEARNING_VERSION} | Generated {escape(report.get("generated_at") or "")}</p>',
         f'<span class="badge">{ready}</span><span class="badge">Confidence: {escape(str(status.get("confidence")))}</span><span class="badge warning">Adaptive Control: {escape(str(report.get("promotion_mode") or "unknown").upper())} | Automatic Weight Changes: {"ENABLED" if report.get("automatic_weight_changes_enabled") else "DISABLED"}</span>',
         '<h2>Dataset Audit</h2>',
-        _html_audit_panels(dataset),
+        _html_audit_panels(dataset, report.get("dataset_coverage") or {}),
         '<h2>Selection Intelligence</h2>',
         '<div class="note">Selection Intelligence v2.23.0 analyses completed native full-field races across Top 1 to Top 5 selection depth. Top 3 is the retail-focus comparison; Top 4 and Top 5 show the additional winner coverage gained by broadening the displayed selections. Analysis remains evidence-only and does not change production prediction logic.</div>',
         _html_selection_depth(selection_summary),
@@ -2409,6 +2637,10 @@ def generate_learning_report_pdf_bytes() -> bytes:
         ["Database schema",DATABASE_SCHEMA_VERSION],
         ["Prediction model",MODEL_VERSION]
     ], [7*cm,9*cm]))
+    coverage = report.get("dataset_coverage") or {}
+    story.append(Paragraph("Dataset Coverage — Completed Runner Factors", styles["RRTHeading"]))
+    story.append(t(["Metric", "Value"], _dataset_coverage_items(coverage), [7*cm,9*cm]))
+    story.append(p(_dataset_coverage_note(coverage)))
     story.append(Paragraph("Trifecta v2.23.0 result history is stored at meeting level. A hit requires all official first three finishers to be contained in the selected five-runner box.", styles["BodyText"]))
     story.append(Paragraph("Learning Recommendation", styles["RRTHeading"])); story.append(Paragraph(escape(str(status.get("recommendation"))), styles["BodyText"]))
     story.append(Paragraph("Current Model Performance", styles["RRTHeading"]))
