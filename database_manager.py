@@ -2,9 +2,10 @@ from typing import Any, Dict, List, Optional
 import json
 
 from database import execute_sql, fetch_all, fetch_one, postgres_status
+from rrt_weight_management import apply_initial_weight_correction
 
 
-SCHEMA_VERSION = "2.23.0"
+SCHEMA_VERSION = "2.23.1"
 
 
 def init_postgres_schema() -> Dict[str, Any]:
@@ -160,7 +161,7 @@ def init_postgres_schema() -> Dict[str, Any]:
             """
         )
 
-        # v2.23.0: additive 16-factor columns, safe on repeated schema initialisation.
+        # v2.23.1: additive 16-factor columns, safe on repeated schema initialisation.
         for factor in ("class_change", "form_trend", "spell_prep"):
             execute_sql(f"ALTER TABLE rrt_runner_factor_snapshots ADD COLUMN IF NOT EXISTS {factor}_score NUMERIC(6,2);")
             execute_sql(f"ALTER TABLE rrt_runner_factor_snapshots ADD COLUMN IF NOT EXISTS weighted_{factor} NUMERIC(8,4);")
@@ -383,35 +384,6 @@ def init_postgres_schema() -> Dict[str, Any]:
         execute_sql("ALTER TABLE rrt_model_weight_sets ADD COLUMN IF NOT EXISTS promotion_evidence_json JSONB NOT NULL DEFAULT '{}'::jsonb;")
         execute_sql("ALTER TABLE rrt_model_weight_sets ADD COLUMN IF NOT EXISTS automatic_promotion BOOLEAN DEFAULT FALSE;")
 
-        # Seed the v2.20.0 production baseline only when no active model exists.
-        # Never overwrite or demote a later automatically promoted weight set.
-        active_weight_set = fetch_one(
-            "SELECT model_version FROM rrt_model_weight_sets WHERE status='Active' ORDER BY activated_at DESC NULLS LAST, created_at DESC LIMIT 1;"
-        ) or {}
-        if not active_weight_set:
-            execute_sql(
-                """
-                INSERT INTO rrt_model_weight_sets
-                    (model_version,status,weights_json,source,notes,activated_at,automatic_promotion)
-                VALUES
-                  ('2.20.0','Active',%s::jsonb,'RRT Predictor','Intelligent Ranking Engine production baseline retained for v2.20.1 shadow promotion validation.',NOW(),FALSE)
-                ON CONFLICT (model_version) DO UPDATE SET
-                  status='Active', weights_json=EXCLUDED.weights_json, source=EXCLUDED.source,
-                  notes=EXCLUDED.notes, activated_at=NOW();
-                """,
-                (json.dumps({'last10': 14, 'win_place': 8, 'track_record': 7, 'distance_record': 7, 'track_distance': 7, 'track_condition': 7, 'trainer': 6, 'jockey': 6, 'trainer_jockey': 8, 'barrier': 4, 'weight': 2, 'market': 14, 'speed': 10}),),
-            )
-        execute_sql(
-            """
-            INSERT INTO rrt_model_weight_sets
-                (model_version,status,weights_json,source,notes,activated_at,automatic_promotion)
-            VALUES
-              ('2.19.6','Rollback',%s::jsonb,'RRT Predictor','Immediate rollback baseline before v2.20.0 Intelligent Ranking Engine.',NULL,FALSE)
-            ON CONFLICT (model_version) DO NOTHING;
-            """,
-            (json.dumps({'last10': 14, 'win_place': 8, 'track_record': 7, 'distance_record': 7, 'track_distance': 7, 'track_condition': 7, 'trainer': 6, 'jockey': 6, 'trainer_jockey': 8, 'barrier': 4, 'weight': 2, 'market': 14, 'speed': 10}),),
-        )
-
         execute_sql(
             """
             CREATE TABLE IF NOT EXISTS rrt_weight_promotion_audit (
@@ -508,26 +480,13 @@ def init_postgres_schema() -> Dict[str, Any]:
         execute_sql("""CREATE TABLE IF NOT EXISTS rrt_profile_refresh_runs (id BIGSERIAL PRIMARY KEY,refresh_id TEXT UNIQUE NOT NULL,meeting_id BIGINT,status TEXT NOT NULL,result_json JSONB NOT NULL DEFAULT '{}'::jsonb,started_at TIMESTAMPTZ DEFAULT NOW(),completed_at TIMESTAMPTZ);""")
         execute_sql("CREATE INDEX IF NOT EXISTS ix_rrt_horse_history_identity ON rrt_horse_history(horse_id,horse_name,run_date DESC);")
         execute_sql("CREATE INDEX IF NOT EXISTS ix_rrt_strike_rate_type ON rrt_entity_strike_rates(entity_type,refreshed_at DESC);")
-        execute_sql(
-            """
-            INSERT INTO rrt_model_versions (version, description, active)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (version)
-            DO UPDATE SET
-                description = EXCLUDED.description,
-                active = EXCLUDED.active;
-            """,
-            (
-                "2.23.0",
-                "RRT Predictor v2.23.0 Top 5 output, autonomous adaptive control and Promotion Controller release.",
-                True,
-            ),
-        )
+        weight_correction = apply_initial_weight_correction()
 
         return {
             "success": True,
             "provider": "PostgreSQL",
             "schema_version": SCHEMA_VERSION,
+            "weight_correction": weight_correction,
             "message": "PostgreSQL schema initialised successfully with duplicate-safe indexes.",
             "tables": [
                 "rrt_model_versions",
@@ -1972,7 +1931,7 @@ def get_pending_prediction_snapshots_for_results(limit: int = 25) -> Dict[str, A
                 SELECT f.meeting_id,f.model_version,MAX(f.track),MAX(f.meeting_date),
                        MIN(f.created_at),TRUE
                 FROM rrt_runner_factor_snapshots f
-                WHERE f.model_version='2.23.0' AND f.meeting_date IS NOT NULL
+                WHERE f.model_version IN ('2.23.0','2.23.1') AND f.meeting_date IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM rrt_prediction_snapshots p
                     WHERE p.meeting_id=f.meeting_id AND p.model_version=f.model_version)
                 GROUP BY f.meeting_id,f.model_version
@@ -1985,7 +1944,7 @@ def get_pending_prediction_snapshots_for_results(limit: int = 25) -> Dict[str, A
               AND (NOT p.factor_only OR COALESCE(r.status,'') <> 'factor_recovered')
             ORDER BY p.meeting_date DESC NULLS LAST,p.prediction_created_at DESC LIMIT %s;
             """, (max(1,min(int(limit),100)),))
-        return {"success":True,"provider":"PostgreSQL","processor_version":"2.23.0",
+        return {"success":True,"provider":"PostgreSQL","processor_version":"2.23.1",
                 "pending_count":len(rows),"pending_predictions":rows}
     except Exception as error:
         return {"success":False,"message":"Failed to load pending meetings.","error":str(error)}

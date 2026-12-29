@@ -5,6 +5,7 @@ from io import BytesIO
 import re
 
 from database import fetch_all, fetch_one
+from rrt_weight_management import get_active_weight_row, FACTOR_KEYS
 
 from factor_analysis import get_factor_effectiveness_report, get_model_health_report, get_freshness_first_up_analysis, get_track_condition_audit
 from adaptive_weight_recommendations import get_weight_recommendations
@@ -13,11 +14,11 @@ from selection_intelligence import get_latest_selection_analysis
 from profile_cache_engine import get_historical_horse_leaderboard, get_strike_rate_leaderboard, get_profile_cache_summary
 
 
-REPORT_VERSION = "2.23.0"
-ANALYTICS_VERSION = "2.23.0"
-DATABASE_SCHEMA_VERSION = "2.23.0"
-MODEL_VERSION = "2.23.0"
-LEARNING_VERSION = "2.23.0"
+REPORT_VERSION = "2.23.1"
+ANALYTICS_VERSION = "2.23.1"
+DATABASE_SCHEMA_VERSION = "2.23.1"
+MODEL_VERSION = "2.23.1"
+LEARNING_VERSION = "2.23.1"
 
 
 
@@ -948,17 +949,21 @@ def _track_rollup_sql(order_clause: str, having_clause: str = "") -> str:
     """
 
 
+def _weight_display(value):
+    return f"{float(value):.2f}" if value is not None else ""
+
+
 def _learning_sixteen_factor_status() -> Dict[str, Any]:
-    """Lightweight, backward-compatible learning report extension."""
-    factors = ("last10", "win_place", "track_record", "distance_record", "track_distance", "track_condition", "trainer", "jockey", "trainer_jockey", "barrier", "weight", "market", "speed", "class_change", "form_trend", "spell_prep")
+    """Report actual validated production weights, including explicit zeros."""
     try:
-        active = fetch_one("SELECT model_version, weights_json FROM rrt_model_weight_sets WHERE status='Active' ORDER BY activated_at DESC NULLS LAST,created_at DESC LIMIT 1;") or {}
-        weights = active.get('weights_json') or {}
-        return {'factor_count':16, 'factor_names':list(factors), 'active_weight_set_version':active.get('model_version'),
-                'active_weights':{k:weights.get(k,0) for k in factors},
-                'new_factor_status':'Captured in v2.23.0 snapshots; historical learning retained'}
+        active=get_active_weight_row()
+        weights=active["weights_json"]
+        return {"factor_count":16,"factor_names":list(FACTOR_KEYS),
+                "active_weight_set_version":active["model_version"],"active_weights":weights,
+                "active_weight_total":round(sum(weights.values()),2),"weight_validation_passed":True,
+                "new_factor_status":"All sixteen explicit keys; zero-weight factors retained for learning."}
     except Exception as error:
-        return {'factor_count':16,'factor_names':list(factors),'error':str(error)}
+        return {"factor_count":16,"factor_names":list(FACTOR_KEYS),"weight_validation_passed":False,"error":str(error)}
 
 
 def _learning_base() -> Dict[str, Any]:
@@ -1570,7 +1575,7 @@ def _learning_no_market_summary() -> Dict[str, Any]:
             """
             SELECT simulation_json, created_at
             FROM rrt_weight_simulations
-            WHERE simulation_group IN ('v2.23.0 no-market-analysis','v2.23.0 no-market-analysis')
+            WHERE simulation_group IN ('v2.23.0 no-market-analysis','v2.23.1 no-market-analysis')
             ORDER BY created_at DESC
             LIMIT 1;
             """
@@ -1788,179 +1793,10 @@ def _learning_latest_selection_analysis_cached() -> Dict[str, Any]:
         }
 
 
-def _learning_weight_recommendations_from_factor_report(
-    factor_effectiveness: Dict[str, Any],
-) -> Dict[str, Any]:
-    """
-    Build the Learning Report weight-recommendation section from the
-    factor-effectiveness result already calculated for this same request.
-
-    This preserves the existing adaptive recommendation thresholds while
-    eliminating:
-      1) a second full get_factor_effectiveness_report() pass; and
-      2) repeated active-weight database reads for every factor.
-    """
-    try:
-        active_row = fetch_one(
-            """
-            SELECT weights_json
-            FROM rrt_model_weight_sets
-            WHERE status = 'Active'
-            ORDER BY activated_at DESC NULLS LAST, created_at DESC
-            LIMIT 1;
-            """
-        ) or {}
-
-        default_weights = {
-            "last10": 14.0,
-            "win_place": 8.0,
-            "track_record": 7.0,
-            "distance_record": 7.0,
-            "track_distance": 7.0,
-            "track_condition": 7.0,
-            "trainer": 6.0,
-            "jockey": 6.0,
-            "trainer_jockey": 8.0,
-            "barrier": 4.0,
-            "weight": 2.0,
-            "market": 14.0,
-            "speed": 10.0,
-        }
-
-        raw_weights = active_row.get("weights_json") or {}
-        if isinstance(raw_weights, dict) and raw_weights:
-            active_weights = {
-                key: _to_float(raw_weights.get(key), value)
-                for key, value in default_weights.items()
-            }
-        else:
-            active_weights = dict(default_weights)
-
-        dataset = factor_effectiveness.get("dataset") or {}
-        dataset_confidence = dataset.get("confidence") or "Low"
-        recommendations: List[Dict[str, Any]] = []
-
-        for factor in factor_effectiveness.get("factors") or []:
-            key = factor.get("factor")
-            label = factor.get("label")
-            current_weight = _to_float(active_weights.get(str(key)), 0.0)
-            combined = _to_float(factor.get("combined_predictive_score"))
-            winner_gap = _to_float(factor.get("winner_gap"))
-            place_gap = _to_float(factor.get("place_gap"))
-            sample_confidence = factor.get("confidence")
-
-            if dataset_confidence in ["Low", "Early"] or sample_confidence == "Low":
-                recommended_weight = current_weight
-                direction = "Hold"
-                priority = "Low"
-                reason = "Dataset is not mature enough for a reliable weight change."
-            elif combined >= 0.18 and winner_gap > 5 and place_gap > 3:
-                recommended_weight = current_weight + 2.0
-                direction = "Increase"
-                priority = "High"
-                reason = (
-                    f"{label} has a strong positive relationship to both winners "
-                    "and placegetters."
-                )
-            elif combined >= 0.10 and (winner_gap > 3 or place_gap > 2):
-                recommended_weight = current_weight + 1.0
-                direction = "Slight Increase"
-                priority = "Medium"
-                reason = (
-                    f"{label} shows useful positive separation in the completed "
-                    "runner dataset."
-                )
-            elif combined <= -0.08 and winner_gap < 0 and place_gap < 0:
-                recommended_weight = max(0.0, current_weight - 2.0)
-                direction = "Reduce"
-                priority = "Medium"
-                reason = (
-                    f"{label} is not separating successful runners and may be "
-                    "over-weighted."
-                )
-            elif abs(combined) < 0.05:
-                recommended_weight = max(0.0, current_weight - 1.0)
-                direction = "Monitor / Possible Reduction"
-                priority = "Low"
-                reason = (
-                    f"{label} has a very weak observed relationship to outcomes."
-                )
-            else:
-                recommended_weight = current_weight
-                direction = "Hold"
-                priority = "Medium"
-                reason = (
-                    f"{label} has an observable but not decisive outcome relationship."
-                )
-
-            recommendations.append(
-                {
-                    "factor": key,
-                    "label": label,
-                    "current_weight": current_weight,
-                    "recommended_weight": round(recommended_weight, 2),
-                    "change": round(recommended_weight - current_weight, 2),
-                    "direction": direction,
-                    "priority": priority,
-                    "confidence": sample_confidence,
-                    "signal_strength": factor.get("signal_strength"),
-                    "combined_predictive_score": combined,
-                    "winner_gap": winner_gap,
-                    "place_gap": place_gap,
-                    "reason": reason,
-                }
-            )
-
-        increase = [item for item in recommendations if _to_float(item.get("change")) > 0]
-        reduce = [item for item in recommendations if _to_float(item.get("change")) < 0]
-        hold = [item for item in recommendations if _to_float(item.get("change")) == 0]
-        net_change = round(
-            sum(_to_float(item.get("change")) for item in recommendations),
-            2,
-        )
-
-        return {
-            "success": True,
-            "provider": "RRT Predictor",
-            "recommendation_version": REPORT_VERSION,
-            "report": "weight_recommendations",
-            "analysis_only": True,
-            "prediction_model_changed": False,
-            "dataset": dataset,
-            "current_model_weights": active_weights,
-            "recommendations": recommendations,
-            "summary": {
-                "dataset_confidence": dataset_confidence,
-                "increase_candidates": len(increase),
-                "reduction_candidates": len(reduce),
-                "hold_candidates": len(hold),
-                "net_recommended_weight_change": net_change,
-                "top_increase_candidates": sorted(
-                    increase,
-                    key=lambda item: _to_float(item.get("change")),
-                    reverse=True,
-                )[:5],
-                "top_reduction_candidates": sorted(
-                    reduce,
-                    key=lambda item: _to_float(item.get("change")),
-                )[:5],
-            },
-            "report_execution": "reused_factor_effectiveness",
-            "safety_note": (
-                "Learning Report recommendations reuse the factor-effectiveness "
-                "analysis already calculated for this request. Production weights "
-                "are unchanged; only the Promotion Controller can authorise a "
-                "production change."
-            ),
-        }
-    except Exception as error:
-        return {
-            "success": False,
-            "provider": "RRT Predictor",
-            "recommendation_version": REPORT_VERSION,
-            "report": "weight_recommendations",
-            "error": str(error),
-        }
+def _learning_weight_recommendations_from_factor_report(factor_effectiveness: Dict[str, Any]) -> Dict[str, Any]:
+    # The general historical factor ranking remains descriptive. Weight
+    # recommendations use a common matched native 16-factor cohort.
+    return get_weight_recommendations()
 
 
 # Dataset coverage is a reporting-only audit of stored, completed runner assessments.
@@ -2214,7 +2050,7 @@ def get_learning_recommendations() -> Dict[str, Any]:
             speed_calibration,
         )
 
-        # v2.23.0 HTML/PDF responsiveness:
+        # v2.23.1 HTML/PDF responsiveness:
         # Freshness is now validated and retained.
         # Track Condition and Model Health reuse the factor analysis already calculated.
         # The expensive No-Market simulation is deferred to its dedicated endpoint.
@@ -2253,6 +2089,7 @@ def get_learning_recommendations() -> Dict[str, Any]:
                 ),
             },
             "dataset": base.get("summary"),
+            "sixteen_factor_status":base.get("sixteen_factor_status"),
             "dataset_coverage": _learning_dataset_coverage(),
             "head_to_head": base.get("head_to_head"),
             "strengths": _learning_strengths(base, tracks, dates),
@@ -2399,7 +2236,7 @@ def _extract_speed_calibration(factor_effectiveness: Dict[str, Any], best_simula
         "SELECT weights_json FROM rrt_model_weight_sets WHERE status='Active' ORDER BY activated_at DESC NULLS LAST, created_at DESC LIMIT 1;"
     ) or {}
     active_weights = active_row.get("weights_json") or {}
-    current_speed_weight = _to_float(active_weights.get("speed"), 10.0)
+    current_speed_weight = get_active_weight_row()["weights_json"]["speed"]
     speed_factor = next((row for row in (factor_effectiveness.get("factors") or []) if str(row.get("factor") or "").strip().lower() == "speed"), {})
     speed_simulations = []
     for row in best_simulations.get("simulations") or []:
@@ -2496,7 +2333,7 @@ def generate_learning_report_html() -> str:
         '<h2>Dataset Audit</h2>',
         _html_audit_panels(dataset, report.get("dataset_coverage") or {}),
         '<h2>Selection Intelligence</h2>',
-        '<div class="note">Selection Intelligence v2.23.0 analyses completed native full-field races across Top 1 to Top 5 selection depth. Top 3 is the retail-focus comparison; Top 4 and Top 5 show the additional winner coverage gained by broadening the displayed selections. Analysis remains evidence-only and does not change production prediction logic.</div>',
+        '<div class="note">Selection Intelligence v2.23.1 analyses completed native full-field races across Top 1 to Top 5 selection depth. Top 3 is the retail-focus comparison; Top 4 and Top 5 show the additional winner coverage gained by broadening the displayed selections. Analysis remains evidence-only and does not change production prediction logic.</div>',
         _html_selection_depth(selection_summary),
         _html_table(['Metric','Value'], [
             ['Near Miss Rate', selection_summary.get('near_miss_rate')],
@@ -2508,16 +2345,16 @@ def generate_learning_report_html() -> str:
             [i.get('priority'), i.get('area'), i.get('recommendation'), i.get('evidence')]
             for i in selection_recommendations[:8]
         ]),
-        '<div class="note"><strong>Trifecta:</strong> v2.23.0 stores the selected five-runner box result. A hit requires all official first three finishers to be contained in the box.</div>',
+        '<div class="note"><strong>Trifecta:</strong> v2.23.1 stores the selected five-runner box result. A hit requires all official first three finishers to be contained in the box.</div>',
         f'<div class="note"><strong>Learning Recommendation:</strong> {escape(str(status.get("recommendation")))}</div>',
         '<h2>Current Model Performance</h2>',
         _html_table(['Metric','Value'], [['Readiness Score', ((report.get('model_health') or {}).get('readiness') or {}).get('score')], ['Dataset Maturity', ((report.get('model_health') or {}).get('readiness') or {}).get('maturity')], ['Next Action', (report.get('model_health') or {}).get('recommended_next_action')]]),
         '<h2>Strengths</h2>', _html_table(['Area','Priority','Metric','Evidence'], [[i.get('area'),i.get('priority'),_pct(i.get('metric_value')) if i.get('metric_value') is not None else '',i.get('evidence')] for i in report.get('strengths') or []]),
         '<h2>Weaknesses</h2>', _html_table(['Area','Priority','Metric','Evidence'], [[i.get('area'),i.get('priority'),_pct(i.get('metric_value')) if i.get('metric_value') is not None else '',i.get('evidence')] for i in report.get('weaknesses') or []]),
         '<h2>Evidence-Based Factor Analysis</h2>',
-        '<div class="note">This section compares completed runner factor scores against actual results. <strong>Current Automated Factor %</strong> is the active PostgreSQL production weight currently used by the automated prediction model. Production weights can change only through an authorised Promotion Controller decision.</div>',
+        '<div class="note">This section compares completed runner factor scores against actual results. <strong>Current Automated Factor %</strong> is the active PostgreSQL production weight currently used by the automated prediction model. New factors with zero weight remain available for adaptive analysis. Configuration D was operator-approved; future automatic changes require promotion gates.</div>',
         '<h3>Factor Effectiveness Ranking</h3>',
-        _html_table(['Rank','Factor','Current Automated Factor %','Winner Gap','Place Gap','Win Corr','Place Corr','Signal','Confidence','Recommendation'], [[i.get('predictive_rank'),i.get('label'),next((r.get('current_weight') for r in ((report.get('weight_recommendations') or {}).get('recommendations') or []) if r.get('factor') == i.get('factor')), ''),i.get('winner_gap'),i.get('place_gap'),i.get('win_correlation'),i.get('place_correlation'),i.get('signal_strength'),i.get('confidence'),(i.get('recommendation') or {}).get('direction')] for i in ((report.get('factor_effectiveness') or {}).get('factors') or [])]),
+        _html_table(['Rank','Factor','Current Automated Factor %','Winner Gap','Place Gap','Win Corr','Place Corr','Signal','Confidence','Recommendation'], [[i.get('predictive_rank'),i.get('label'),_weight_display(((report.get('sixteen_factor_status') or {}).get('active_weights') or {}).get(i.get('factor'))),i.get('winner_gap'),i.get('place_gap'),i.get('win_correlation'),i.get('place_correlation'),i.get('signal_strength'),i.get('confidence'),(i.get('recommendation') or {}).get('direction')] for i in ((report.get('factor_effectiveness') or {}).get('factors') or [])]),
         '<h2>Priority Action Plan</h2>', _html_table(['Priority','Action','Reason','Next Step'], [[i.get('priority'),i.get('action'),i.get('reason'),i.get('next_step')] for i in report.get('priority_action_plan') or []]),
         '<h2>Strongest Tracks*</h2><div class="note">Track tables require at least 3 recorded RRT prediction meetings per track.</div>', _html_table(['Track','Meetings','Races','Accuracy','RRT v Race Data AI'], [[i.get('track'),i.get('meeting_count'),i.get('race_count'),_pct(i.get('avg_overall_accuracy')),_pct(i.get('avg_rrt_vs_pf_ai_gap'))] for i in (tracks.get('strong_tracks') or [])[:10]]),
         '<h2>Weakest Tracks*</h2>', _html_table(['Track','Meetings','Races','Accuracy','RRT v Race Data AI'], [[i.get('track'),i.get('meeting_count'),i.get('race_count'),_pct(i.get('avg_overall_accuracy')),_pct(i.get('avg_rrt_vs_pf_ai_gap'))] for i in (tracks.get('review_tracks') or [])[:10]]),
@@ -2641,7 +2478,7 @@ def generate_learning_report_pdf_bytes() -> bytes:
     story.append(Paragraph("Dataset Coverage — Completed Runner Factors", styles["RRTHeading"]))
     story.append(t(["Metric", "Value"], _dataset_coverage_items(coverage), [7*cm,9*cm]))
     story.append(p(_dataset_coverage_note(coverage)))
-    story.append(Paragraph("Trifecta v2.23.0 result history is stored at meeting level. A hit requires all official first three finishers to be contained in the selected five-runner box.", styles["BodyText"]))
+    story.append(Paragraph("Trifecta v2.23.1 result history is stored at meeting level. A hit requires all official first three finishers to be contained in the selected five-runner box.", styles["BodyText"]))
     story.append(Paragraph("Learning Recommendation", styles["RRTHeading"])); story.append(Paragraph(escape(str(status.get("recommendation"))), styles["BodyText"]))
     story.append(Paragraph("Current Model Performance", styles["RRTHeading"]))
     story.append(t(["Metric","Value"], [["Overall Accuracy",_pct(dataset.get('avg_overall_accuracy'))],["Top Win",_pct(dataset.get('avg_top_win_strike_rate'))],["Each Way",_pct(dataset.get('avg_each_way_strike_rate'))],["Roughie E/Way",_pct(dataset.get('avg_roughie_strike_rate'))],["Double",_pct(dataset.get('avg_double_strike_rate'))],["Quadrella",_pct(dataset.get('avg_quaddie_strike_rate'))],["Race Data AI Top Win",_pct(dataset.get('avg_pf_ai_top_win_strike_rate'))],["RRT Advantage",_pct(dataset.get('avg_rrt_vs_pf_ai_gap'))],["RRT / Race Data AI / Ties",f"{h2h.get('rrt_wins')} / {h2h.get('pf_ai_wins')} / {h2h.get('ties')}"]], [7*cm,9*cm]))
@@ -2649,12 +2486,12 @@ def generate_learning_report_pdf_bytes() -> bytes:
         story.append(Paragraph(title, styles["RRTHeading"])); story.append(t(["Area","Priority","Metric","Evidence"], rows, [3.5*cm,2.2*cm,2.2*cm,8.5*cm]))
     story.append(PageBreak())
     story.append(Paragraph("Evidence-Based Factor Analysis", styles["RRTHeading"]))
-    story.append(Paragraph("This section compares completed runner factor scores against actual results. Current Automated Factor % is the active PostgreSQL production weight currently used by the automated prediction model. Production weights can change only through an authorised Promotion Controller decision.", styles["BodyText"]))
+    story.append(Paragraph("This section compares completed runner factor scores against actual results. Current Automated Factor % is the active PostgreSQL production weight currently used by the automated prediction model. New factors with zero weight remain available for adaptive analysis. Configuration D was operator-approved; future automatic changes require promotion gates.", styles["BodyText"]))
     factor_effectiveness = report.get("factor_effectiveness") or {}
     weight_recommendations = report.get("weight_recommendations") or {}
-    current_factor_weights = {i.get('factor'): i.get('current_weight') for i in (weight_recommendations.get('recommendations') or [])}
+    current_factor_weights = (report.get('sixteen_factor_status') or {}).get('active_weights') or {}
     story.append(Paragraph("Factor Effectiveness Ranking", styles["RRTHeading"]))
-    story.append(t(["Rank","Factor","Current Automated Factor %","Win Gap","Place Gap","Win Corr","Place Corr","Signal","Conf"], [[i.get('predictive_rank'),i.get('label'),current_factor_weights.get(i.get('factor'), ''),i.get('winner_gap'),i.get('place_gap'),i.get('win_correlation'),i.get('place_correlation'),i.get('signal_strength'),i.get('confidence')] for i in (factor_effectiveness.get('factors') or [])], [0.8*cm,2.6*cm,2.3*cm,1.6*cm,1.6*cm,1.6*cm,1.6*cm,1.8*cm,1.5*cm]))
+    story.append(t(["Rank","Factor","Current Automated Factor %","Win Gap","Place Gap","Win Corr","Place Corr","Signal","Conf"], [[i.get('predictive_rank'),i.get('label'),_weight_display(current_factor_weights.get(i.get('factor'))),i.get('winner_gap'),i.get('place_gap'),i.get('win_correlation'),i.get('place_correlation'),i.get('signal_strength'),i.get('confidence')] for i in (factor_effectiveness.get('factors') or [])], [0.8*cm,2.6*cm,2.3*cm,1.6*cm,1.6*cm,1.6*cm,1.6*cm,1.8*cm,1.5*cm]))
     story.append(Paragraph("Priority Action Plan", styles["RRTHeading"])); story.append(t(["Priority","Action","Reason","Next Step"], [[i.get('priority'),i.get('action'),i.get('reason'),i.get('next_step')] for i in report.get('priority_action_plan') or []], [2.2*cm,3.8*cm,5*cm,5.6*cm]))
     story.append(Paragraph("Strongest Tracks*", styles["RRTHeading"])); story.append(t(["Track","Meetings","Races","Accuracy","RRT v Race Data AI"], [[i.get('track'),i.get('meeting_count'),i.get('race_count'),_pct(i.get('avg_overall_accuracy')),_pct(i.get('avg_rrt_vs_pf_ai_gap'))] for i in (tracks.get('strong_tracks') or [])[:10]]))
     story.append(Paragraph("Weakest Tracks*", styles["RRTHeading"])); story.append(t(["Track","Meetings","Races","Accuracy","RRT v Race Data AI"], [[i.get('track'),i.get('meeting_count'),i.get('race_count'),_pct(i.get('avg_overall_accuracy')),_pct(i.get('avg_rrt_vs_pf_ai_gap'))] for i in (tracks.get('review_tracks') or [])[:10]]))
@@ -2719,7 +2556,7 @@ def generate_learning_report_pdf_bytes() -> bytes:
     doc.build(story); buffer.seek(0); return buffer.getvalue()
 
 # ---------------------------------------------------------------------
-# v2.23.0 RRT Predictor Systems Report
+# v2.23.1 RRT Predictor Systems Report
 # ---------------------------------------------------------------------
 
 def get_systems_report() -> Dict[str, Any]:
@@ -2781,7 +2618,7 @@ def get_systems_report() -> Dict[str, Any]:
             "release": {
                 "backend_version": REPORT_VERSION,
                 "model_release": MODEL_VERSION,
-                "database_schema_version": "2.23.0",
+                "database_schema_version": "2.23.1",
                 "production_weight_set": active.get("model_version"),
                 "promotion_controller_mode": promotion.get("promotion_mode"),
             },
@@ -2812,7 +2649,7 @@ def get_systems_report() -> Dict[str, Any]:
                 "automatic_live_promotion": promotion.get("automatic_weight_changes_enabled"),
                 "production_weights_changed_by_report": False,
             },
-            "next_phase": "v2.23.0 autonomous learning is LIVE and validated. Continue unattended results processing, adaptive candidate evaluation and Promotion Controller gating; future production weight changes remain subject to all configured safety gates.",
+            "next_phase": "v2.23.1 includes operator-approved Configuration D and gated autonomous learning. Continue unattended results processing, held-out candidate evaluation and monitoring; race-ranking evidence does not establish meeting-level or ROI performance.",
         }
     except Exception as error:
         return {
@@ -2838,7 +2675,7 @@ def generate_systems_report_html() -> str:
         for k, v in counts.items()
     )
     return f"""
-    <html><head><title>RRT Predictor Systems Report v2.23.0</title>
+    <html><head><title>RRT Predictor Systems Report v2.23.1</title>
     <style>body{{font-family:Arial,sans-serif;margin:32px;color:#222}}table{{border-collapse:collapse;width:100%;margin:12px 0 24px}}td,th{{border:1px solid #bbb;padding:8px;text-align:left}}th{{background:#eee}}.ok{{color:#087830;font-weight:bold}}</style></head>
     <body><h1>RRT Predictor Systems Report</h1>
     <p><strong>Generated:</strong> {escape(str(report.get('generated_at')))}</p>

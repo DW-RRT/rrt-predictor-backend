@@ -2,65 +2,21 @@ from typing import Any, Dict, List, Optional
 import json
 import uuid
 import hashlib
+import os
 
 from database import fetch_all, fetch_one, execute_sql
+from rrt_weight_management import (CONFIG_D, BENCHMARK, get_active_weight_row,
+    get_rollback_weight_row, normalise_weights, validate_weights, score_from_components)
+from rrt_weight_evaluation import load_evaluation_rows
 
 
-SIMULATOR_VERSION = "2.23.0"
-MODEL_VERSION = "2.23.0"
+SIMULATOR_VERSION = "2.23.1"
+MODEL_VERSION = "2.23.1"
 
 
-CURRENT_MODEL_WEIGHTS = {
-    "last10": 14.0,
-    "win_place": 8.0,
-    "track_record": 7.0,
-    "distance_record": 7.0,
-    "track_distance": 7.0,
-    "track_condition": 7.0,
-    "trainer": 6.0,
-    "jockey": 6.0,
-    "trainer_jockey": 8.0,
-    "barrier": 4.0,
-    "weight": 2.0,
-    "market": 14.0,
-    "speed": 10.0,
-    "class_change": 0.0, "form_trend": 0.0, "spell_prep": 0.0,
-}
-
-ROLLBACK_MODEL_WEIGHTS = {
-    "last10": 15.0,
-    "win_place": 9.0,
-    "track_record": 8.0,
-    "distance_record": 8.0,
-    "track_distance": 8.0,
-    "track_condition": 8.0,
-    "trainer": 7.0,
-    "jockey": 7.0,
-    "trainer_jockey": 9.0,
-    "barrier": 4.0,
-    "weight": 3.0,
-    "market": 14.0,
-    "speed": 0.0,
-}
-
-
-
-DEFAULT_TEST_WEIGHTS = {
-    "last10": 14.0,
-    "win_place": 8.0,
-    "track_record": 7.0,
-    "distance_record": 7.0,
-    "track_distance": 7.0,
-    "track_condition": 7.0,
-    "trainer": 6.0,
-    "jockey": 6.0,
-    "trainer_jockey": 8.0,
-    "barrier": 4.0,
-    "weight": 2.0,
-    "market": 14.0,
-    "speed": 10.0,
-    "class_change": 0.0, "form_trend": 0.0, "spell_prep": 0.0,
-}
+CURRENT_MODEL_WEIGHTS = dict(CONFIG_D)
+ROLLBACK_MODEL_WEIGHTS = dict(BENCHMARK)
+DEFAULT_TEST_WEIGHTS = dict(CONFIG_D)
 
 
 DEFAULT_SINGLE_FACTOR_SUITE = [
@@ -129,14 +85,7 @@ FACTOR_SCORE_COLUMNS = {
 
 
 def _active_weights() -> Dict[str, float]:
-    try:
-        row = fetch_one("SELECT weights_json FROM rrt_model_weight_sets WHERE status='Active' ORDER BY activated_at DESC NULLS LAST, created_at DESC LIMIT 1;") or {}
-        raw = row.get("weights_json") or {}
-        if isinstance(raw, dict) and raw:
-            return {key: _to_float(raw.get(key), value) for key, value in CURRENT_MODEL_WEIGHTS.items()}
-    except Exception:
-        pass
-    return dict(CURRENT_MODEL_WEIGHTS)
+    return get_active_weight_row()["weights_json"]
 
 def _to_float(value: Any, default: float = 0.0) -> float:
     try:
@@ -161,85 +110,43 @@ def _json_dumps(value: Any) -> str:
     return json.dumps(value, default=str)
 
 
-def _normalise_weights(weights: Optional[Dict[str, Any]]) -> Dict[str, float]:
-    merged = dict(CURRENT_MODEL_WEIGHTS)
-    for key, value in (weights or {}).items():
-        if key in merged:
-            merged[key] = max(0.0, _to_float(value, merged[key]))
-    return merged
+def _normalise_weights(weights: Optional[Dict[str, Any]], base=None) -> Dict[str, float]:
+    return normalise_weights(weights or {},base=base if base is not None else _active_weights())
 
 
 def _score_runner_from_weights(row: Dict[str, Any], weights: Dict[str, float]) -> float:
-    weighted_sum = 0.0
-    weight_total = 0.0
-    for factor_key, column in FACTOR_SCORE_COLUMNS.items():
-        factor_score = _to_float(row.get(column), 50.0)
-        factor_weight = _to_float(weights.get(factor_key), 0.0)
-        weighted_sum += factor_score * factor_weight
-        weight_total += factor_weight
-    if weight_total <= 0:
-        return 0.0
-    return round(weighted_sum / weight_total, 2)
+    return score_from_components(row,weights)
 
-
-
-_NEW_FACTORS = ("class_change", "form_trend", "spell_prep")
 
 def needs_new_factors(*weight_sets):
-    return any(float(w.get(k) or 0) > 0 for w in weight_sets for k in _NEW_FACTORS)
+    # All v2.23.1 comparisons always require the same complete 16-factor cohort.
+    return True
+
 
 def dataset_fingerprint(rows):
-    columns = ("meeting_id", "race_number", "runner_key", "model_version", "actual_position", "market_price", "market_rank", *FACTOR_SCORE_COLUMNS.values())
+    columns = ("meeting_id", "race_number", "runner_key", "model_version", "actual_position",
+               "market_price", "market_rank", *FACTOR_SCORE_COLUMNS.values())
     records = sorted(json.dumps([r.get(c) for c in columns], default=str, separators=(",", ":")) for r in rows)
     return hashlib.sha256("\n".join(records).encode()).hexdigest()
 
 
 def eligible_rows(rows):
-    # Conservative: reject the entire captured race, including unresolved runners.
-    groups = {}
+    # Rows passed here have already passed source-level field matching. This
+    # defensive final check rejects incomplete fields and duplicate runners.
+    groups={}
     for row in rows:
-        groups.setdefault((row.get("meeting_id"), row.get("race_number")), []).append(row)
-    return [r for group in groups.values()
-            if len(group) >= 2
-            and len({r.get("runner_key") for r in group}) == len(group)
-            and all(r.get("runner_key") is not None and r.get("actual_position") is not None
-                    and int(r["actual_position"]) > 0
-                    and all(r.get(k + "_score") is not None for k in _NEW_FACTORS) for r in group)
-            and any(r["actual_position"] == 1 for r in group)
-            for r in group]
+        groups.setdefault((row.get("meeting_id"),row.get("race_number")),[]).append(row)
+    out=[]
+    for group in groups.values():
+        if len(group)<4 or len({r.get("runner_key") for r in group})!=len(group): continue
+        if sorted(int(r["actual_position"]) for r in group if r.get("actual_position") is not None)!=list(range(1,len(group)+1)): continue
+        if any(r.get(col) is None for r in group for col in FACTOR_SCORE_COLUMNS.values()): continue
+        out.extend(group)
+    return out
 
 
-def _load_completed_runner_rows(min_meeting_date: Optional[str]=None, max_meeting_date: Optional[str]=None, strict: bool=False) -> List[Dict[str, Any]]:
-    where_parts = [
-        "actual_position IS NOT NULL",
-        "race_number IS NOT NULL",
-        "meeting_id IS NOT NULL",
-        "model_version IN ('2.18.3','2.18.4','2.19.0','2.19.1','2.19.2','2.19.3','2.19.4','2.19.5a','2.19.5b','2.19.6','2.20.0','2.20.0a','2.20.1','2.21.0','2.22.0','2.22.1','2.22.2','2.23.0')",
-    ]
-    params: List[Any] = []
-    if min_meeting_date:
-        where_parts.append("meeting_date >= %s")
-        params.append(min_meeting_date)
-    if max_meeting_date:
-        where_parts.append("meeting_date <= %s")
-        params.append(max_meeting_date)
-    if strict:
-        where_parts.remove("actual_position IS NOT NULL")
-        where_parts.append("model_version = '2.23.0'")
-    where_sql = " AND ".join(where_parts)
-    return fetch_all(f"""
-        SELECT meeting_id, model_version, track, meeting_date, race_id, race_number,
-               runner_key, runner_name, tab_number, final_score, confidence,
-               market_price, market_rank, last10_score, win_place_score,
-               track_record_score, distance_record_score, track_distance_record_score,
-               track_condition_score, trainer_score, jockey_score, trainer_jockey_score,
-               barrier_score, weight_score, market_score, speed_score,
-               class_change_score, form_trend_score, spell_prep_score, actual_position, actual_price,
-               hit_win, hit_place, factor_json
-        FROM rrt_runner_factor_snapshots
-        WHERE {where_sql}
-        ORDER BY meeting_date ASC, meeting_id ASC, race_number ASC, runner_name ASC;
-    """, tuple(params))
+def _load_completed_runner_rows(min_meeting_date=None,max_meeting_date=None,strict=True):
+    return load_evaluation_rows(min_meeting_date,max_meeting_date)
 
 
 def _group_by_race(rows: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
@@ -262,7 +169,7 @@ def _evaluate_race_rows(race_rows: List[Dict[str, Any]], weights: Dict[str, floa
     scored=[]
     for row in race_rows:
         item={**row,"simulated_score":_score_runner_from_weights(row,weights)}; item.update(_category_scores(item)); scored.append(item)
-    win_ranked=sorted(scored,key=lambda x:(_to_float(x.get("win_score")),-_to_float(x.get("market_price"),9999)),reverse=True)
+    win_ranked=sorted(scored,key=lambda x:(_to_float(x.get("win_score")),-_to_float(x.get("market_price"),9999),str(x.get("runner_key") or "")),reverse=True)
     top_win=win_ranked[:4]; win_keys={x.get("runner_key") for x in top_win}
     ew_ranked=sorted(scored,key=lambda x:_to_float(x.get("each_way_score")),reverse=True)
     each_way=[x for x in ew_ranked if x.get("runner_key") not in win_keys][:2]
@@ -421,6 +328,7 @@ def _calculate_sensitivity_metrics(
             key=lambda item: (
                 _to_float(item.get("simulated_score")),
                 -_to_float(item.get("market_price"), 9999),
+                str(item.get("runner_key") or ""),
             ),
             reverse=True,
         )
@@ -429,6 +337,7 @@ def _calculate_sensitivity_metrics(
             key=lambda item: (
                 _to_float(item.get("simulated_score")),
                 -_to_float(item.get("market_price"), 9999),
+                str(item.get("runner_key") or ""),
             ),
             reverse=True,
         )
@@ -527,23 +436,21 @@ def _sensitivity_interpretation(
 
     return "Moderate sensitivity: rankings changed but outcome improvement was not proven."
 
-def run_weight_simulation(test_weights: Optional[Dict[str, Any]]=None, simulation_name: str="v2.23.0 analysis-only simulation", notes: str="", min_meeting_date: Optional[str]=None, max_meeting_date: Optional[str]=None, roughie_min_price: float=7.0, roughie_min_market_rank: int=5, roughie_min_score: float=50.0, save_result: bool=True,
+def run_weight_simulation(test_weights: Optional[Dict[str, Any]]=None, simulation_name: str="v2.23.1 analysis-only simulation", notes: str="", min_meeting_date: Optional[str]=None, max_meeting_date: Optional[str]=None, roughie_min_price: float=7.0, roughie_min_market_rank: int=5, roughie_min_score: float=50.0, save_result: bool=True,
     simulation_group: str = "manual",
     factor_tested: Optional[str] = None,
     old_weight: Optional[float] = None,
     new_weight: Optional[float] = None,
     change_amount: Optional[float] = None,
     _preloaded_rows: Optional[List[Dict[str, Any]]] = None,
-    _preloaded_grouped: Optional[Dict[str, List[Dict[str, Any]]]] = None) -> Dict[str, Any]:
+    _preloaded_grouped: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    _baseline_weights: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     try:
-        rows = _preloaded_rows if _preloaded_rows is not None else _load_completed_runner_rows(min_meeting_date, max_meeting_date)
-        grouped = _preloaded_grouped if _preloaded_grouped is not None else _group_by_race(rows)
-        current_weights = _normalise_weights(_active_weights())
-        proposed_weights = _normalise_weights(test_weights or current_weights)
-        strict = needs_new_factors(current_weights, proposed_weights)
-        if strict:
-            rows = eligible_rows(_load_completed_runner_rows(min_meeting_date, max_meeting_date, strict=True))
-            grouped = _group_by_race(rows)
+        rows = eligible_rows(_preloaded_rows if _preloaded_rows is not None else _load_completed_runner_rows(min_meeting_date,max_meeting_date))
+        grouped = _group_by_race(rows)
+        current_weights = validate_weights(_baseline_weights) if _baseline_weights is not None else _active_weights()
+        proposed_weights = _normalise_weights(test_weights or current_weights,base=current_weights)
+        strict = True
         if not grouped:
             return {"success": False, "error": "No eligible completed races", "dataset": {"completed_runner_rows": 0, "race_count": 0, "strict_new_factors": strict}}
         current_result = _evaluate_grouped_races(grouped, current_weights, 0.0, 0, 0.0)
@@ -566,7 +473,7 @@ def run_weight_simulation(test_weights: Optional[Dict[str, Any]]=None, simulatio
             "change_amount": change_amount,
             "analysis_only": True,
             "prediction_model_changed": False,
-            "dataset": {"fingerprint": dataset_fingerprint(rows), "strict_new_factors": strict, "completed_runner_rows": len(rows), "race_count": len(grouped), "min_meeting_date": min_meeting_date, "max_meeting_date": max_meeting_date},
+            "dataset": {"fingerprint": dataset_fingerprint(rows), "strict_new_factors": strict, "completed_runner_rows": len(rows), "race_count": len(grouped), "min_meeting_date": min((r["meeting_date"] for r in rows),default=None), "max_meeting_date": max((r["meeting_date"] for r in rows),default=None), "distinct_dates":len({r["meeting_date"] for r in rows}),"scope":"native matched 16-factor race-level diagnostic"},
             "roughie_rules": {"method": "value_ranked_from_meeting_ranks_5_to_20", "thresholds_applied": False, "top_20_framework": True},
             "current_weights": current_weights,
             "test_weights": proposed_weights,
@@ -580,7 +487,7 @@ def run_weight_simulation(test_weights: Optional[Dict[str, Any]]=None, simulatio
             ),
             "recommendation": _simulation_recommendation(improvement),
             "notes": notes,
-            "safety_note": "Calibration evidence only. The baseline is loaded from the active PostgreSQL production weight set; this endpoint does not change it.",
+            "safety_note": "Calibration evidence only. A named comparison baseline can be supplied internally; otherwise the validated active PostgreSQL set is used. This endpoint does not change production.",
         }
         if save_result:
             response["postgres_history"] = save_weight_simulation(response)
@@ -664,7 +571,7 @@ def run_default_simulation_suite(
         results: List[Dict[str, Any]] = []
         rows = _load_completed_runner_rows(min_meeting_date, max_meeting_date)
         grouped = _group_by_race(rows)
-        active_weights = _normalise_weights(_active_weights())
+        active_weights = _active_weights()
 
         for test in DEFAULT_SINGLE_FACTOR_SUITE:
             factor = test.get("factor")
@@ -679,20 +586,21 @@ def run_default_simulation_suite(
             result = run_weight_simulation(
                 test_weights=test_weights,
                 simulation_name=str(label),
-                notes="v2.23.0 active-baseline Top 20 Value Index suite",
+                notes="v2.23.1 active-baseline Top 20 Value Index suite",
                 min_meeting_date=min_meeting_date,
                 max_meeting_date=max_meeting_date,
                 roughie_min_price=roughie_min_price,
                 roughie_min_market_rank=roughie_min_market_rank,
                 roughie_min_score=roughie_min_score,
                 save_result=True,
-                simulation_group="v2.23.0 active-baseline Top 20 Value Index suite",
+                simulation_group="v2.23.1 active-baseline Top 20 Value Index suite",
                 factor_tested=factor,
                 old_weight=old_weight,
                 new_weight=new_weight,
                 change_amount=round(new_weight - old_weight, 2),
                 _preloaded_rows=rows,
                 _preloaded_grouped=grouped,
+                _baseline_weights=active_weights,
             )
 
             results.append(
@@ -767,32 +675,35 @@ def run_production_calibration(
     min_meeting_date: Optional[str] = None,
     max_meeting_date: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run the retained production-calibration comparison under v2.23.0 metadata."""
+    """Run the retained production-calibration comparison under v2.23.1 metadata."""
     return run_weight_simulation(
-        test_weights=CURRENT_MODEL_WEIGHTS,
-        simulation_name="v2.23.0 production calibration",
-        notes="Rollback baseline versus active calibrated production weights on completed native full-field rows.",
+        test_weights=dict(CONFIG_D),
+        simulation_name="v2.23.1 production calibration",
+        notes="Audited v2.22.2 benchmark versus fixed Configuration D on matched 16-factor rows.",
+        _baseline_weights=BENCHMARK,
         min_meeting_date=min_meeting_date,
         max_meeting_date=max_meeting_date,
         roughie_min_price=7.0,
         roughie_min_market_rank=5,
         roughie_min_score=50.0,
         save_result=True,
-        simulation_group="v2.23.0 production calibration",
+        simulation_group="v2.23.1 production calibration",
     )
 
 
 def get_active_weight_summary() -> Dict[str, Any]:
     active_weights = _active_weights()
+    rollback_weights = (get_rollback_weight_row() or {}).get("weights_json") or {}
     return {
         "success": True,
         "simulator_version": SIMULATOR_VERSION,
         "model_version": MODEL_VERSION,
         "active_weights": active_weights,
-        "rollback_weights": ROLLBACK_MODEL_WEIGHTS,
+        "rollback_weights": rollback_weights,
         "active_weight_total": round(sum(active_weights.values()), 2),
-        "rollback_weight_total": round(sum(ROLLBACK_MODEL_WEIGHTS.values()), 2),
-        "automatic_weight_changes_enabled": False,
+        "rollback_weight_total": round(sum(rollback_weights.values()), 2),
+        "automatic_weight_changes_enabled": os.getenv("RRT_PROMOTION_MODE","shadow").strip().lower()=="live",
+        "production_weights_changed_by_this_request":False,
     }
 
 
@@ -813,23 +724,24 @@ def get_simulation_report(simulation_id: Optional[str]=None) -> Dict[str, Any]:
 
 
 def run_no_market_comparison(min_meeting_date: Optional[str]=None, max_meeting_date: Optional[str]=None) -> Dict[str, Any]:
-    """v2.23.0 analysis-only comparison: remove Market and normalise remaining active weights."""
+    """v2.23.1 analysis-only comparison: remove Market and normalise remaining active weights."""
     active = _active_weights()
     no_market = dict(active)
     no_market["market"] = 0.0
     remaining = sum(max(0.0, _to_float(v)) for v in no_market.values())
     if remaining <= 0:
-        return {"success":False,"analysis_version":"2.23.0","error":"No positive non-market weight available."}
-    normalised = {k: round((max(0.0,_to_float(v))/remaining)*100.0,6) for k,v in no_market.items()}
+        return {"success":False,"analysis_version":"2.23.1","error":"No positive non-market weight available."}
+    normalised = normalise_weights(no_market)
     result = run_weight_simulation(
         test_weights=normalised,
-        simulation_name="v2.23.0 No-Market historical comparison",
+        _baseline_weights=active,
+        simulation_name="v2.23.1 No-Market historical comparison",
         notes="Analysis only: Market removed; all remaining active production weights proportionally normalised. Production is unchanged.",
         min_meeting_date=min_meeting_date,
         max_meeting_date=max_meeting_date,
         save_result=True,
-        simulation_group="v2.23.0 no-market-analysis",
+        simulation_group="v2.23.1 no-market-analysis",
     )
     if isinstance(result, dict):
-        result.update({"analysis_version":"2.23.0","analysis":"no_market_comparison","analysis_only":True,"market_removed":True,"production_weights_changed":False,"normalised_no_market_weights":normalised,"saved_for_reporting":True})
+        result.update({"analysis_version":"2.23.1","analysis":"no_market_comparison","analysis_only":True,"market_removed":True,"production_weights_changed":False,"normalised_no_market_weights":normalised,"saved_for_reporting":True})
     return result

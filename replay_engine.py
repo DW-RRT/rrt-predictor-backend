@@ -4,43 +4,15 @@ import json
 import uuid
 
 from database import execute_sql, fetch_all, fetch_one
+from rrt_weight_management import (CONFIG_D, BENCHMARK, get_active_weight_row,
+    normalise_weights, validate_weights, score_from_components)
+from rrt_weight_evaluation import load_evaluation_rows
 
-REPLAY_VERSION = "2.23.0"
-MODEL_VERSION = "2.23.0"
+REPLAY_VERSION = "2.23.1"
+MODEL_VERSION = "2.23.1"
 
-ROLLBACK_WEIGHTS: Dict[str, float] = {
-    "last10": 0.15,
-    "win_place": 0.08,
-    "track_record": 0.08,
-    "distance_record": 0.09,
-    "track_distance": 0.09,
-    "track_condition": 0.12,
-    "trainer": 0.10,
-    "jockey": 0.08,
-    "trainer_jockey": 0.12,
-    "barrier": 0.04,
-    "weight": 0.02,
-    "market": 0.03,
-    "speed": 0.0,
-    "class_change": 0.0, "form_trend": 0.0, "spell_prep": 0.0,
-}
-
-DEFAULT_WEIGHTS: Dict[str, float] = {
-    "last10": 0.15,
-    "win_place": 0.09,
-    "track_record": 0.08,
-    "distance_record": 0.08,
-    "track_distance": 0.08,
-    "track_condition": 0.08,
-    "trainer": 0.07,
-    "jockey": 0.07,
-    "trainer_jockey": 0.09,
-    "barrier": 0.04,
-    "weight": 0.03,
-    "market": 0.14,
-    "speed": 0.0,
-    "class_change": 0.0, "form_trend": 0.0, "spell_prep": 0.0,
-}
+ROLLBACK_WEIGHTS = dict(BENCHMARK)
+DEFAULT_WEIGHTS = dict(CONFIG_D)
 
 FACTOR_COLUMNS = {
     "last10": "last10_score",
@@ -69,60 +41,19 @@ def _float(value: Any, default: float = 0.0) -> float:
         return default
 
 
-def _normalise_weights(overrides: Optional[Dict[str, Any]] = None) -> Dict[str, float]:
-    weights = dict(DEFAULT_WEIGHTS)
-    for key, value in (overrides or {}).items():
-        if key in weights and value is not None:
-            parsed = _float(value, weights[key])
-            if parsed < 0:
-                raise ValueError(f"Replay weight '{key}' cannot be negative.")
-            weights[key] = parsed
-    total = sum(weights.values())
-    if total <= 0:
-        raise ValueError("Replay weights must have a positive total.")
-    return {key: round(value / total, 8) for key, value in weights.items()}
+def _normalise_weights(overrides=None,base=None):
+    return normalise_weights(overrides or {},base=base if base is not None else get_active_weight_row()["weights_json"])
 
 
-def _score(row: Dict[str, Any], weights: Dict[str, float]) -> float:
-    return round(sum(_float(row.get(column), 50.0) * weights[key] for key, column in FACTOR_COLUMNS.items()), 4)
+def _score(row,weights):
+    return score_from_components(row,weights)
 
 
-from simulator_engine import needs_new_factors, eligible_rows, dataset_fingerprint
+from simulator_engine import eligible_rows, dataset_fingerprint
 
-def _dataset(min_meeting_date: Optional[str], max_meeting_date: Optional[str], model_version: Optional[str], strict: bool=False) -> List[Dict[str, Any]]:
-    clauses = ["actual_position IS NOT NULL", "race_number IS NOT NULL"]
-    params: List[Any] = []
-    if min_meeting_date:
-        clauses.append("meeting_date >= %s")
-        params.append(min_meeting_date)
-    if max_meeting_date:
-        clauses.append("meeting_date <= %s")
-        params.append(max_meeting_date)
-    if model_version:
-        clauses.append("model_version = %s")
-        params.append(model_version)
-    else:
-        clauses.append("model_version IN ('2.18.3','2.18.4','2.19.0','2.19.1','2.19.2','2.19.3','2.19.4','2.19.5a','2.19.5b','2.19.6','2.20.0','2.20.0a','2.20.1','2.21.0','2.22.0','2.22.1','2.22.2','2.23.0')")
-    if strict:
-        clauses.remove("actual_position IS NOT NULL")
-        clauses.append("model_version = '2.23.0'")
-    clauses.append("meeting_id IS NOT NULL")
-    return fetch_all(
-        f"""
-        SELECT meeting_id, model_version, track, meeting_date, race_id, race_number,
-               runner_key, runner_name, tab_number, final_score, confidence,
-               market_price, market_rank, actual_position, actual_price,
-               last10_score, win_place_score, track_record_score,
-               distance_record_score, track_distance_record_score,
-               track_condition_score, trainer_score, jockey_score,
-               trainer_jockey_score, barrier_score, weight_score, market_score, speed_score,
-               class_change_score, form_trend_score, spell_prep_score
-        FROM rrt_runner_factor_snapshots
-        WHERE {' AND '.join(clauses)}
-        ORDER BY meeting_date, meeting_id, race_number, runner_key;
-        """,
-        tuple(params),
-    )
+
+def _dataset(min_meeting_date,max_meeting_date,model_version,strict=True):
+    return load_evaluation_rows(min_meeting_date,max_meeting_date,model_version)
 
 
 def _race_key(row: Dict[str, Any]) -> Tuple[Any, Any]:
@@ -136,7 +67,7 @@ def _metrics(groups: Dict[Tuple[Any, Any], List[Dict[str, Any]]], score_key: str
     winner_rank_bands = {"top_4": 0, "rank_5": 0, "ranks_6_8": 0, "ranks_9_12": 0, "ranks_13_20": 0, "outside_top_20": 0}
     selections: List[Dict[str, Any]] = []
     for key, runners in groups.items():
-        ranked = sorted(runners, key=lambda r: (_float(r.get(score_key)), -_float(r.get("market_price"))), reverse=True)
+        ranked = sorted(runners, key=lambda r: (_float(r.get(score_key)), -_float(r.get("market_price"),9999),str(r.get("runner_key") or "")), reverse=True)
         if not ranked:
             continue
         races += 1
@@ -198,7 +129,7 @@ def _metrics(groups: Dict[Tuple[Any, Any], List[Dict[str, Any]]], score_key: str
 
 
 def run_historical_replay(
-    replay_name: str = "v2.23.0 production-versus-candidate replay",
+    replay_name: str = "v2.23.1 production-versus-candidate replay",
     test_weights: Optional[Dict[str, Any]] = None,
     min_meeting_date: Optional[str] = None,
     max_meeting_date: Optional[str] = None,
@@ -207,18 +138,15 @@ def run_historical_replay(
     roughie_min_market_rank: int = 5,
     save_result: bool = True,
     include_selections: bool = False,
+    _preloaded_rows=None, _baseline_weights=None,
 ) -> Dict[str, Any]:
     try:
-        weights = _normalise_weights(test_weights)
-        rows = _dataset(min_meeting_date, max_meeting_date, model_version)
+        current_weights = validate_weights(_baseline_weights) if _baseline_weights is not None else get_active_weight_row()["weights_json"]
+        weights = _normalise_weights(test_weights or current_weights,base=current_weights)
+        source = _preloaded_rows if _preloaded_rows is not None else _dataset(min_meeting_date,max_meeting_date,model_version)
+        rows = [dict(r) for r in eligible_rows(source)]
         groups: Dict[Tuple[Any, Any], List[Dict[str, Any]]] = {}
-        active_row=fetch_one("SELECT weights_json FROM rrt_model_weight_sets WHERE status='Active' ORDER BY activated_at DESC NULLS LAST,created_at DESC LIMIT 1;") or {}
-        current_weights = _normalise_weights(active_row.get("weights_json") or DEFAULT_WEIGHTS)
-        if test_weights is None:
-            weights = current_weights
-        strict = needs_new_factors(current_weights, weights)
-        if strict:
-            rows = eligible_rows(_dataset(min_meeting_date, max_meeting_date, model_version, strict=True))
+        strict=True
         if not rows:
             return {"success": False, "error": "No eligible completed races", "dataset": {"runner_count": 0, "race_count": 0, "strict_new_factors": strict}}
         for row in rows:
@@ -237,10 +165,10 @@ def run_historical_replay(
             "replay_id": replay_id, "replay_name": replay_name, "analysis_only": True,
             "production_weights_changed": False, "model_version": model_version or MODEL_VERSION,
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "dataset": {"fingerprint": dataset_fingerprint(rows), "strict_new_factors": strict, "runner_count": len(rows), "race_count": len(groups), "meeting_count": len({r.get('meeting_id') for r in rows}),
+            "dataset": {"fingerprint": dataset_fingerprint(rows), "strict_new_factors": strict, "runner_count": len(rows), "race_count": len(groups), "meeting_count": len({r.get('meeting_id') for r in rows}), "distinct_dates":len({r["meeting_date"] for r in rows}),"scope":"native matched 16-factor race-level diagnostic",
                         "min_meeting_date": min((r.get("meeting_date") for r in rows if r.get("meeting_date") is not None), default=None),
                         "max_meeting_date": max((r.get("meeting_date") for r in rows if r.get("meeting_date") is not None), default=None)},
-            "production_weights": current_weights, "candidate_weights": weights,
+            "production_weights": current_weights, "candidate_weights": weights, "weight_units": "percent",
             "roughie_rules": {"method": "value_ranked_from_meeting_ranks_5_to_20", "thresholds_applied": False, "top_20_framework": True},
             "current_metrics": {k: v for k, v in current.items() if k != "selections"},
             "replay_metrics": {k: v for k, v in replay.items() if k != "selections"},

@@ -71,6 +71,8 @@ from database_manager import (
 )
 
 from database import execute_sql, fetch_one, fetch_all
+from rrt_weight_management import (get_active_weight_row, get_rollback_weight_row,
+    apply_initial_weight_correction, rollback_weights, FACTOR_KEYS, MODEL_VERSION)
 
 from performance_reports import (
     get_overall_performance_report,
@@ -158,7 +160,7 @@ from profile_cache_engine import (
 
 app = FastAPI(
     title="RRT Predictor Backend",
-    version="2.23.0",
+    version="2.23.1",
 )
 
 app.add_middleware(
@@ -173,6 +175,8 @@ app.add_middleware(
 # ---------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------
+
+WEIGHT_CORRECTION_STATE: Dict[str, Any] = {"ready": False, "status": "pending"}
 
 CACHE_TTL_SECONDS = 300
 CACHE: Dict[str, Dict[str, Any]] = {}
@@ -881,10 +885,10 @@ def root():
         "app": "RRT Predictor Backend",
         "status": "running",
         "source": "Stored Excel Database + TAB Web + Racing Australia",
-        "version": "2.23.0",
+        "version": "2.23.1",
         "app_version": "1.0.0",
-        "backend_version": "2.23.0",
-        "model_version": "2.23.0",
+        "backend_version": "2.23.1",
+        "model_version": "2.23.1",
     }
 
 
@@ -894,11 +898,13 @@ def health():
         "status": "ok",
         "source": "RRT Predictor Live Race Data",
         "provider": "Race Data API",
-        "version": "2.23.0",
+        "version": "2.23.1",
         "app_version": "1.0.0",
-        "backend_version": "2.23.0",
-        "model_version": "2.23.0",
-        "cache_ttl_seconds": 300
+        "backend_version": "2.23.1",
+        "model_version": "2.23.1",
+        "cache_ttl_seconds": 300,
+        "weight_correction_ready": WEIGHT_CORRECTION_STATE["ready"],
+        "weight_correction_status": WEIGHT_CORRECTION_STATE["status"]
     }
 
 
@@ -995,11 +1001,11 @@ def api_route_check():
     return {
         "success": all(route_availability.values()),
         "app": "RRT Predictor Backend",
-        "version": "2.23.0",
+        "version": "2.23.1",
         "app_version": "1.0.0",
-        "backend_version": "2.23.0",
-        "model_version": "2.23.0",
-        "database_schema_version": "2.23.0",
+        "backend_version": "2.23.1",
+        "model_version": "2.23.1",
+        "database_schema_version": "2.23.1",
         "required_routes": route_availability,
         "postgres_routes_available": all(
             route_availability.get(route)
@@ -1106,7 +1112,7 @@ def api_route_check():
     }
 
 # ---------------------------------------------------------------------
-# Historical Profile Intelligence Routes - RRT Predictor v2.23.0
+# Historical Profile Intelligence Routes - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 @app.get("/api/profiles/summary")
@@ -1150,7 +1156,10 @@ def api_postgres_status():
 
 @app.get("/api/postgres-init")
 def api_postgres_init():
-    return init_postgres_schema()
+    result=init_postgres_schema()
+    WEIGHT_CORRECTION_STATE.update({"ready":bool(result.get("success")),
+        "status":"ready" if result.get("success") else "blocked"})
+    return result
 
 
 @app.get("/api/postgres-summary")
@@ -1219,7 +1228,7 @@ async def api_import_historical_performance(
         }
 
 # ---------------------------------------------------------------------
-# Performance Reporting Routes - RRT Predictor v2.23.0
+# Performance Reporting Routes - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 @app.get("/api/reports/overall")
@@ -1266,7 +1275,7 @@ def api_report_systems_html():
 
 
 # ---------------------------------------------------------------------
-# Performance Analytics Routes - RRT Predictor v2.23.0
+# Performance Analytics Routes - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 @app.get("/api/analytics/summary")
@@ -1305,7 +1314,7 @@ def api_analytics_learning_readiness():
 
 
 # ---------------------------------------------------------------------
-# Learning Centre Routes - RRT Predictor v2.23.0
+# Learning Centre Routes - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 @app.get("/api/learning/recommendations")
@@ -1343,7 +1352,7 @@ def api_learning_report_pdf():
 
 
 # ---------------------------------------------------------------------
-# Factor Capture Routes - RRT Predictor v2.23.0
+# Factor Capture Routes - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 @app.get("/api/speed-rating/summary")
@@ -1372,7 +1381,7 @@ def api_factor_capture_summary():
 
 
 # ---------------------------------------------------------------------
-# Evidence-Based Factor Analysis Routes - RRT Predictor v2.23.0
+# Evidence-Based Factor Analysis Routes - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 @app.get("/api/analysis/factor-effectiveness")
@@ -1391,12 +1400,12 @@ def api_analysis_factor_trends(
 def api_analysis_weight_recommendations():
     report = get_weight_recommendations()
     if isinstance(report, dict):
-        report["recommendation_version"] = "2.23.0"
+        report["recommendation_version"] = "2.23.1"
         report["analysis_only"] = True
         report["prediction_model_changed"] = False
         report["safety_note"] = (
             "Recommendations are measured against the active calibrated production weights. "
-            "They are evaluated through the v2.23.0 Promotion Controller; production weights change only when the configured promotion gates pass and live mode is authorised."
+            "They are evaluated through the v2.23.1 Promotion Controller; production weights change only when the configured promotion gates pass and live mode is authorised."
         )
     return report
 
@@ -1422,12 +1431,12 @@ def api_simulator_no_market_comparison(min_meeting_date: Optional[str]=Query(Non
     return run_no_market_comparison(min_meeting_date=min_meeting_date, max_meeting_date=max_meeting_date)
 
 # ---------------------------------------------------------------------
-# Historical Weight Simulation Routes - RRT Predictor v2.23.0
+# Historical Weight Simulation Routes - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 @app.get("/api/simulator/run")
 def api_simulator_run(
-    simulation_name: str = Query("v2.23.0 analysis-only simulation"),
+    simulation_name: str = Query("v2.23.1 analysis-only simulation"),
     notes: str = Query(""),
     min_meeting_date: Optional[str] = Query(None),
     max_meeting_date: Optional[str] = Query(None),
@@ -1447,6 +1456,9 @@ def api_simulator_run(
     weight: Optional[float] = Query(None),
     market: Optional[float] = Query(None),
     speed: Optional[float] = Query(None),
+    class_change: Optional[float] = Query(None),
+    form_trend: Optional[float] = Query(None),
+    spell_prep: Optional[float] = Query(None),
 ):
     test_weights = {
         key: value
@@ -1464,6 +1476,7 @@ def api_simulator_run(
             "weight": weight,
             "market": market,
             "speed": speed,
+            "class_change": class_change, "form_trend": form_trend, "spell_prep": spell_prep,
         }.items()
         if value is not None
     }
@@ -1511,17 +1524,29 @@ def api_simulator_run_production_calibration(
 
 @app.get("/api/model/weights")
 def api_model_weights():
-    active = fetch_one("SELECT model_version,weights_json,source,notes,activated_at,automatic_promotion,promoted_by_cycle_id FROM rrt_model_weight_sets WHERE status='Active' ORDER BY activated_at DESC NULLS LAST,created_at DESC LIMIT 1;") or {}
-    rollback = fetch_one("SELECT model_version,weights_json,source,notes,activated_at FROM rrt_model_weight_sets WHERE status='Rollback' ORDER BY created_at DESC LIMIT 1;") or {}
-    active_weights = active.get("weights_json") or {}
-    rollback_weights = rollback.get("weights_json") or {}
-    promotion_status = get_promotion_status()
-    return {"success":True,"model_version":"2.23.0","active_weight_set":active.get("model_version"),"active_weights":active_weights,"rollback_weight_set":rollback.get("model_version"),"rollback_weights":rollback_weights,"active_weight_total":round(sum(float(v) for v in active_weights.values()),2) if active_weights else 0.0,"rollback_weight_total":round(sum(float(v) for v in rollback_weights.values()),2) if rollback_weights else 0.0,"automatic_weight_changes_enabled":bool(promotion_status.get("automatic_weight_changes_enabled")),"promotion_mode":promotion_status.get("promotion_mode"),"shadow_mode_active":promotion_status.get("shadow_mode_active"),"last_promoted_by_cycle_id":active.get("promoted_by_cycle_id")}
+    try:
+        active = get_active_weight_row()
+        rollback = get_rollback_weight_row()
+        active_weights = active["weights_json"]
+        rollback_weights = rollback.get("weights_json") or {}
+        promotion_status = get_promotion_status()
+        return {"success":True,"model_version":MODEL_VERSION,"active_weight_set":active["model_version"],
+                "active_weights":active_weights,"rollback_weight_set":rollback.get("model_version"),
+                "rollback_weights":rollback_weights,"active_weight_total":round(sum(active_weights.values()),2),
+                "rollback_weight_total":round(sum(rollback_weights.values()),2),
+                "factor_count":len(FACTOR_KEYS),"weight_validation_passed":True,
+                "nonzero_factor_count":sum(v>0 for v in active_weights.values()),
+                "automatic_weight_changes_enabled":bool(promotion_status.get("automatic_weight_changes_enabled")),
+                "promotion_mode":promotion_status.get("promotion_mode"),"shadow_mode_active":promotion_status.get("shadow_mode_active"),
+                "last_promoted_by_cycle_id":active.get("promoted_by_cycle_id")}
+    except Exception as error:
+        return {"success":False,"model_version":MODEL_VERSION,"weight_validation_passed":False,"message":str(error)}
+
 
 @app.get("/api/model/promotion-audit")
 def api_model_promotion_audit(limit: int = Query(20)):
     rows = fetch_all("SELECT promotion_id,cycle_id,from_weight_set,to_weight_set,decision,applied,rollback_available,created_at FROM rrt_weight_promotion_audit ORDER BY created_at DESC LIMIT %s;", (max(1,min(limit,100)),))
-    return {"success":True,"model_version":"2.23.0","audit_count":len(rows),"audits":rows}
+    return {"success":True,"model_version":"2.23.1","audit_count":len(rows),"audits":rows}
 
 @app.get("/api/model/promotion-status")
 def api_model_promotion_status():
@@ -1536,21 +1561,18 @@ def api_model_candidates(limit: int = Query(20)):
 @app.post("/api/model/run-promotion-cycle")
 def api_model_run_promotion_cycle(
     cycle_id: Optional[str] = Query(None),
-    candidate_name: str = Query("v2.23.0 autonomous promotion candidate"),
+    candidate_name: str = Query("v2.23.1 autonomous promotion candidate"),
 ):
     return run_promotion_cycle(cycle_id=cycle_id, candidate_name=candidate_name, save_result=True)
 
 
 @app.get("/api/model/rollback")
 def api_model_rollback():
-    active = fetch_one("SELECT model_version,weights_json FROM rrt_model_weight_sets WHERE status='Active' ORDER BY activated_at DESC NULLS LAST,created_at DESC LIMIT 1;") or {}
-    rollback = fetch_one("SELECT model_version,weights_json FROM rrt_model_weight_sets WHERE status='Rollback' ORDER BY created_at DESC LIMIT 1;") or {}
-    if not rollback:
-        return {"success":False,"message":"No rollback weight set is available."}
-    execute_sql("UPDATE rrt_model_weight_sets SET status='Archive' WHERE status='Active';")
-    execute_sql("UPDATE rrt_model_weight_sets SET status='Active',activated_at=NOW() WHERE model_version=%s;",(rollback.get("model_version"),))
-    execute_sql("UPDATE rrt_model_weight_sets SET status='Rollback' WHERE model_version=%s;",(active.get("model_version"),))
-    return {"success":True,"message":"Production weights rolled back.","active_weight_set":rollback.get("model_version"),"previous_weight_set":active.get("model_version")}
+    try:
+        return rollback_weights()
+    except Exception as error:
+        return {"success":False,"message":str(error)}
+
 
 @app.get("/api/simulator/history")
 def api_simulator_history(limit: int = Query(20)):
@@ -1565,7 +1587,7 @@ def api_simulator_best(limit: int = Query(10)):
 
 
 # ---------------------------------------------------------------------
-# Selection Intelligence Routes - RRT Predictor v2.23.0
+# Selection Intelligence Routes - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 @app.get("/api/selection-intelligence/run")
@@ -1606,12 +1628,12 @@ def api_selection_intelligence_category_analysis():
 
 
 # ---------------------------------------------------------------------
-# Native Adaptive Learning Routes - RRT Predictor v2.23.0
+# Native Adaptive Learning Routes - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 @app.get("/api/adaptive-learning/run")
 def api_adaptive_learning_run(
-    cycle_name: str = Query("v2.23.0 autonomous adaptive learning cycle"),
+    cycle_name: str = Query("v2.23.1 autonomous adaptive learning cycle"),
 ):
     return run_adaptive_learning_cycle(cycle_name=cycle_name, save_result=True)
 
@@ -1637,12 +1659,12 @@ def api_adaptive_learning_summary():
 
 
 # ---------------------------------------------------------------------
-# Historical Replay Engine Routes - RRT Predictor v2.23.0
+# Historical Replay Engine Routes - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 @app.get("/api/replay/run")
 def api_replay_run(
-    replay_name: str = Query("v2.23.0 production-versus-candidate replay"),
+    replay_name: str = Query("v2.23.1 production-versus-candidate replay"),
     min_meeting_date: Optional[str] = Query(None),
     max_meeting_date: Optional[str] = Query(None),
     model_version: Optional[str] = Query(None),
@@ -1660,6 +1682,9 @@ def api_replay_run(
     weight: Optional[float] = Query(None),
     market: Optional[float] = Query(None),
     speed: Optional[float] = Query(None),
+    class_change: Optional[float] = Query(None),
+    form_trend: Optional[float] = Query(None),
+    spell_prep: Optional[float] = Query(None),
 ):
     test_weights = {
         key: value for key, value in {
@@ -1669,6 +1694,7 @@ def api_replay_run(
             "trainer_jockey": trainer_jockey, "barrier": barrier, "weight": weight,
             "market": market,
             "speed": speed,
+            "class_change": class_change, "form_trend": form_trend, "spell_prep": spell_prep,
         }.items() if value is not None
     }
     return run_historical_replay(
@@ -2011,7 +2037,7 @@ def api_predict(
 
 
 # ---------------------------------------------------------------------
-# Punting Form Results / Accuracy helpers (RRT Predictor v2.23.0)
+# Punting Form Results / Accuracy helpers (RRT Predictor v2.23.1)
 # ---------------------------------------------------------------------
 
 def _normalise_runner_name(value: Any) -> str:
@@ -2145,7 +2171,8 @@ def _save_prediction_snapshot(
         "provider": prediction_response.get("provider"),
         "source": prediction_response.get("source"),
         "prediction_type": prediction_response.get("prediction_type"),
-        "model_version": "2.23.0",
+        "model_version": prediction_response.get("model_version") or MODEL_VERSION,
+        "active_weight_set_version": prediction_response.get("active_weight_set_version"),
         "meeting_date": prediction_response.get("meeting_date"),
         "track": prediction_response.get("track"),
         "track_condition": prediction_response.get("track_condition"),
@@ -2432,7 +2459,7 @@ def _compare_prediction_to_results(
     return {
         "success": True,
         "provider": "Punting Form",
-        "source": "RRT Predictor v2.23.0 Single-Factor Historical Simulation Suite",
+        "source": "RRT Predictor v2.23.1 Single-Factor Historical Simulation Suite",
         "meeting_id": prediction_snapshot.get("meeting_id"),
         "track": results.get("track") or prediction_snapshot.get("track"),
         "meeting_date": results.get("meeting_date") or prediction_snapshot.get("meeting_date"),
@@ -2473,7 +2500,7 @@ def _compare_prediction_to_results(
 
 
 # ---------------------------------------------------------------------
-# Trifecta result audit / backfill - RRT Predictor v2.23.0
+# Trifecta result audit / backfill - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 def _trifecta_result_history_summary() -> Dict[str, Any]:
@@ -2523,7 +2550,7 @@ def _trifecta_result_history_summary() -> Dict[str, Any]:
 
         return {
             "success": True,
-            "trifecta_version": "2.23.0",
+            "trifecta_version": "2.23.1",
             "analysis": "meeting_level_box_trifecta_history",
             "summary": summary,
             "eligible_missing_history": int(eligible_missing.get("count") or 0),
@@ -2536,7 +2563,7 @@ def _trifecta_result_history_summary() -> Dict[str, Any]:
     except Exception as error:
         return {
             "success": False,
-            "trifecta_version": "2.23.0",
+            "trifecta_version": "2.23.1",
             "analysis": "meeting_level_box_trifecta_history",
             "error": str(error),
         }
@@ -2544,7 +2571,7 @@ def _trifecta_result_history_summary() -> Dict[str, Any]:
 
 def _backfill_trifecta_result_history(limit: int = 100) -> Dict[str, Any]:
     """
-    Populate missing v2.23.0 meeting-level Trifecta outcomes from already-saved
+    Populate missing v2.23.1 meeting-level Trifecta outcomes from already-saved
     prediction and result snapshots. No external API call is made.
 
     Existing non-null Trifecta history is never overwritten.
@@ -2665,7 +2692,7 @@ def _backfill_trifecta_result_history(limit: int = 100) -> Dict[str, Any]:
 
         return {
             "success": True,
-            "trifecta_version": "2.23.0",
+            "trifecta_version": "2.23.1",
             "backfill": "saved_prediction_and_result_snapshots_only",
             "requested_limit": safe_limit,
             "eligible_rows_selected": len(rows),
@@ -2680,7 +2707,7 @@ def _backfill_trifecta_result_history(limit: int = 100) -> Dict[str, Any]:
     except Exception as error:
         return {
             "success": False,
-            "trifecta_version": "2.23.0",
+            "trifecta_version": "2.23.1",
             "backfill": "saved_prediction_and_result_snapshots_only",
             "error": str(error),
         }
@@ -2688,7 +2715,7 @@ def _backfill_trifecta_result_history(limit: int = 100) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------
-# Automatic Results Processor - RRT Predictor v2.23.0
+# Automatic Results Processor - RRT Predictor v2.23.1
 # ---------------------------------------------------------------------
 
 def _process_single_meeting_results(
@@ -2703,7 +2730,7 @@ def _process_single_meeting_results(
         prediction_snapshot = {"meeting_id": meeting_id, "model_version": model_version}
         prediction_source = "factor_only"
     elif not prediction_snapshot or prediction_snapshot.get("model_version") != model_version:
-        requested_model_version = str(model_version or "2.23.0")
+        requested_model_version = str(model_version or "2.23.1")
         postgres_prediction = load_prediction_snapshot_from_postgres(
             meeting_id=meeting_id,
             model_version=requested_model_version,
@@ -2713,7 +2740,7 @@ def _process_single_meeting_results(
             return {
                 "success": False,
                 "provider": "RRT Predictor",
-                "source": "RRT Predictor v2.23.0 Automatic Results Processor",
+                "source": "RRT Predictor v2.23.1 Automatic Results Processor",
                 "meeting_id": meeting_id,
                 "status": "prediction_missing",
                 "message": "No stored prediction found in memory or PostgreSQL.",
@@ -2810,7 +2837,7 @@ def run_results_processor_once(
         return {
             "success": False,
             "provider": "RRT Predictor",
-            "processor_version": "2.23.0",
+            "processor_version": "2.23.1",
             "message": "Unable to load pending predictions.",
             "pending_response": pending_response,
         }
@@ -2884,7 +2911,7 @@ def run_results_processor_once(
     return {
         "success": True,
         "provider": "RRT Predictor",
-        "processor_version": "2.23.0",
+        "processor_version": "2.23.1",
         "run_at": datetime.utcnow().isoformat() + "Z",
         "limit": limit,
         "pending_count": pending_response.get("pending_count"),
@@ -2930,7 +2957,7 @@ def _run_autonomous_control_if_due(results_run: Dict[str, Any]) -> Dict[str, Any
 
     try:
         learning = run_adaptive_learning_cycle(
-            cycle_name="v2.23.0 autonomous adaptive learning cycle",
+            cycle_name="v2.23.1 autonomous adaptive learning cycle",
             save_result=True,
         )
         cycle_id = learning.get("cycle_id")
@@ -2946,7 +2973,7 @@ def _run_autonomous_control_if_due(results_run: Dict[str, Any]) -> Dict[str, Any
 
         promotion = run_promotion_cycle(
             cycle_id=cycle_id,
-            candidate_name="v2.23.0 autonomous adaptive promotion candidate",
+            candidate_name="v2.23.1 autonomous adaptive promotion candidate",
             save_result=True,
         )
         gate = promotion.get("promotion_gate") or {}
@@ -3019,6 +3046,16 @@ def api_trifecta_backfill(
 
 @app.on_event("startup")
 async def startup_results_processor():
+    # This transaction activates the user-approved Configuration D once. A
+    # failed precondition leaves the DB untouched; predictions fail closed.
+    try:
+        correction = await asyncio.to_thread(apply_initial_weight_correction)
+        WEIGHT_CORRECTION_STATE.update({"ready":True,"status":"ready"})
+        print(f"RRT_WEIGHT_CORRECTION {correction}", flush=True)
+    except Exception as error:
+        WEIGHT_CORRECTION_STATE.update({"ready":False,"status":"blocked"})
+        safe_message=str(error) if isinstance(error,(ValueError,RuntimeError)) else type(error).__name__
+        print(f"RRT_WEIGHT_CORRECTION_BLOCKED {safe_message}", flush=True)
     if AUTO_RESULTS_PROCESSOR_ENABLED:
         asyncio.create_task(_results_processor_loop())
 
@@ -3028,7 +3065,7 @@ def api_results_processor_status():
     return {
         "success": True,
         "provider": "RRT Predictor",
-        "processor_version": "2.23.0",
+        "processor_version": "2.23.1",
         "state": AUTO_RESULTS_PROCESSOR_STATE,
         "adaptive_control": AUTO_ADAPTIVE_CONTROL_STATE,
         "promotion_status": get_promotion_status(),
@@ -3211,7 +3248,7 @@ def api_punting_form_predict(
                 "factor_capture_message": factor_history.get("message"),
                 "factor_capture_error": factor_history.get("error"),
                 "model_version": snapshot.get("model_version"),
-                "note": "v2.23.0 persistence status is reported from the actual PostgreSQL save response; runner-factor capture is reported separately.",
+                "note": "v2.23.1 persistence status is reported from the actual PostgreSQL save response; runner-factor capture is reported separately.",
             }
 
         public_build_started = time.perf_counter()
@@ -3228,7 +3265,7 @@ def api_punting_form_predict(
             flush=True,
         )
 
-        # v2.23.0 retained optimisation: refresh profile caches after the compact
+        # v2.23.1 retained optimisation: refresh profile caches after the compact
         # prediction response is returned, rather than blocking the live request.
         if prediction_response.get("success"):
             background_tasks.add_task(
@@ -3328,7 +3365,7 @@ def api_punting_form_performance(
         return {
             "success": False,
             "provider": "RRT Predictor",
-            "source": "RRT Predictor v2.23.0 Single-Factor Historical Simulation Suite",
+            "source": "RRT Predictor v2.23.1 Single-Factor Historical Simulation Suite",
             "meeting_id": meeting_id,
             "error": str(error),
         }

@@ -1,5 +1,7 @@
 from typing import Any, Dict, List, Optional
 import time
+from contextvars import ContextVar
+from rrt_weight_management import get_active_weight_row, engine_weights
 
 from database import fetch_all, fetch_one
 from rrt_new_factors import load_historical_factor_profiles
@@ -20,63 +22,27 @@ from punting_form_client import (
 )
 
 
-MODEL_VERSION = "2.23.0"
-PREDICTION_TYPE = "RRT Predictor v2.23.0 - Top 5 Display + Autonomous Control + Trifecta Intelligence"
+MODEL_VERSION = "2.23.1"
+PREDICTION_TYPE = "RRT Predictor v2.23.1 - Top 5 Display + Autonomous Control + Trifecta Intelligence"
 
-SCORING_WEIGHTS = {
-    "recent_form_last10": 0.14,
-    "win_place": 0.08,
-    "track_record": 0.07,
-    "distance_record": 0.07,
-    "track_distance_record": 0.07,
-    "track_condition_record": 0.07,
-    "trainer_a2e": 0.06,
-    "jockey_a2e": 0.06,
-    "trainer_jockey_a2e_combo": 0.08,
-    "barrier": 0.04,
-    "weight_carried": 0.02,
-    "market_price": 0.14,
-    "speed_rating": 0.10,
-    "class_change": 0.0,
-    "form_trend": 0.0,
-    "spell_prep": 0.0,
-}
+# Each prediction binds one immutable database weight snapshot for all runners,
+# weighted breakdowns, multis and persisted metadata. No zero/default fallback.
+_SCORING_CONTEXT = ContextVar("rrt_scoring_context", default=None)
 
-_WEIGHT_CACHE = {"loaded_at": 0.0, "weights": None, "weight_set_version": "2.23.0"}
 
 def refresh_active_scoring_weights(force: bool = False) -> Dict[str, float]:
-    """Load the active production weight set from PostgreSQL with a short cache."""
-    now = time.time()
-    if not force and _WEIGHT_CACHE.get("weights") and now - float(_WEIGHT_CACHE.get("loaded_at") or 0) < 60:
-        return dict(SCORING_WEIGHTS)
-    try:
-        row = fetch_one("""
-            SELECT model_version, weights_json
-            FROM rrt_model_weight_sets
-            WHERE status = 'Active'
-            ORDER BY activated_at DESC NULLS LAST, created_at DESC
-            LIMIT 1;
-        """) or {}
-        raw = row.get("weights_json") or {}
-        mapping = {
-            "last10":"recent_form_last10", "win_place":"win_place", "track_record":"track_record",
-            "distance_record":"distance_record", "track_distance":"track_distance_record",
-            "track_condition":"track_condition_record", "trainer":"trainer_a2e", "jockey":"jockey_a2e",
-            "trainer_jockey":"trainer_jockey_a2e_combo", "barrier":"barrier",
-            "weight":"weight_carried", "market":"market_price", "speed":"speed_rating",
-            "class_change":"class_change", "form_trend":"form_trend", "spell_prep":"spell_prep",
-        }
-        total = sum(float(raw.get(k) or 0) for k in mapping)
-        if total > 0:
-            for source_key, target_key in mapping.items():
-                SCORING_WEIGHTS[target_key] = round(float(raw.get(source_key) or 0) / total, 8)
-            _WEIGHT_CACHE.update({"loaded_at": now, "weights": dict(SCORING_WEIGHTS), "weight_set_version": row.get("model_version") or MODEL_VERSION})
-    except Exception:
-        pass
-    return dict(SCORING_WEIGHTS)
+    return engine_weights(get_active_weight_row()["weights_json"])
+
+
+def _scoring_weights() -> Dict[str, float]:
+    current = _SCORING_CONTEXT.get()
+    return dict(current[1]) if current is not None else refresh_active_scoring_weights()
+
 
 def get_active_weight_set_version() -> str:
-    return str(_WEIGHT_CACHE.get("weight_set_version") or MODEL_VERSION)
+    current = _SCORING_CONTEXT.get()
+    return current[0] if current is not None else get_active_weight_row()["model_version"]
+
 
 PF_AI_STRATEGY = {
     "active": False,
@@ -503,23 +469,24 @@ def select_each_way_distinct(all_ranked: List[Dict[str, Any]], top_win: List[Dic
 
 
 def build_weighted_breakdown(score_breakdown: Dict[str, Any]) -> Dict[str, float]:
+    weights = _scoring_weights()
     weighted = {
-        "last10_form": safe_float(score_breakdown.get("last10_form")) * SCORING_WEIGHTS["recent_form_last10"],
-        "win_place": safe_float(score_breakdown.get("win_place")) * SCORING_WEIGHTS["win_place"],
-        "track_record": safe_float(score_breakdown.get("track_record")) * SCORING_WEIGHTS["track_record"],
-        "distance_record": safe_float(score_breakdown.get("distance_record")) * SCORING_WEIGHTS["distance_record"],
-        "track_distance_record": safe_float(score_breakdown.get("track_distance_record")) * SCORING_WEIGHTS["track_distance_record"],
-        "track_condition_record": safe_float(score_breakdown.get("track_condition_record")) * SCORING_WEIGHTS["track_condition_record"],
-        "trainer": safe_float(score_breakdown.get("trainer")) * SCORING_WEIGHTS["trainer_a2e"],
-        "jockey": safe_float(score_breakdown.get("jockey")) * SCORING_WEIGHTS["jockey_a2e"],
-        "trainer_jockey": safe_float(score_breakdown.get("trainer_jockey")) * SCORING_WEIGHTS["trainer_jockey_a2e_combo"],
-        "barrier": safe_float(score_breakdown.get("barrier")) * SCORING_WEIGHTS["barrier"],
-        "weight": safe_float(score_breakdown.get("weight")) * SCORING_WEIGHTS["weight_carried"],
-        "market_price": safe_float(score_breakdown.get("market_price")) * SCORING_WEIGHTS["market_price"],
-        "speed_rating": safe_float(score_breakdown.get("speed_rating")) * SCORING_WEIGHTS["speed_rating"],
-        "class_change": safe_float(score_breakdown.get("class_change"),50) * SCORING_WEIGHTS["class_change"],
-        "form_trend": safe_float(score_breakdown.get("form_trend"),50) * SCORING_WEIGHTS["form_trend"],
-        "spell_prep": safe_float(score_breakdown.get("spell_prep"),50) * SCORING_WEIGHTS["spell_prep"],
+        "last10_form": safe_float(score_breakdown.get("last10_form")) * weights["recent_form_last10"],
+        "win_place": safe_float(score_breakdown.get("win_place")) * weights["win_place"],
+        "track_record": safe_float(score_breakdown.get("track_record")) * weights["track_record"],
+        "distance_record": safe_float(score_breakdown.get("distance_record")) * weights["distance_record"],
+        "track_distance_record": safe_float(score_breakdown.get("track_distance_record")) * weights["track_distance_record"],
+        "track_condition_record": safe_float(score_breakdown.get("track_condition_record")) * weights["track_condition_record"],
+        "trainer": safe_float(score_breakdown.get("trainer")) * weights["trainer_a2e"],
+        "jockey": safe_float(score_breakdown.get("jockey")) * weights["jockey_a2e"],
+        "trainer_jockey": safe_float(score_breakdown.get("trainer_jockey")) * weights["trainer_jockey_a2e_combo"],
+        "barrier": safe_float(score_breakdown.get("barrier")) * weights["barrier"],
+        "weight": safe_float(score_breakdown.get("weight")) * weights["weight_carried"],
+        "market_price": safe_float(score_breakdown.get("market_price")) * weights["market_price"],
+        "speed_rating": safe_float(score_breakdown.get("speed_rating")) * weights["speed_rating"],
+        "class_change": safe_float(score_breakdown.get("class_change"),50) * weights["class_change"],
+        "form_trend": safe_float(score_breakdown.get("form_trend"),50) * weights["form_trend"],
+        "spell_prep": safe_float(score_breakdown.get("spell_prep"),50) * weights["spell_prep"],
     }
 
     return {
@@ -558,9 +525,11 @@ def build_factor_capture_runner(runner: Dict[str, Any]) -> Dict[str, Any]:
         "confidence": runner.get("confidence"),
         "score_breakdown": runner.get("score_breakdown"),
         "weighted_breakdown": runner.get("weighted_breakdown"),
-        "scoring_weights": SCORING_WEIGHTS,
+        "scoring_weights": _scoring_weights(),
         "active_weight_set_version": get_active_weight_set_version(),
         "speed_profile": runner.get("speed_profile"),
+        "meeting_rank": runner.get("meeting_rank"),
+        "new_factor_metadata": runner.get("new_factor_metadata"),
         "pf_ai": runner.get("pf_ai") or _rating_payload_from_runner(runner),
         "pf_ai_strategy": runner.get("pf_ai_strategy") or PF_AI_STRATEGY,
         "historical_horse_profile": runner.get("historical_horse_profile"),
@@ -617,23 +586,24 @@ def score_runner(
     form_trend_score = safe_float(new_factors.get("form_trend_score"), 50.0)
     spell_prep_score = safe_float(new_factors.get("spell_prep_score"), 50.0)
 
+    weights = _scoring_weights()
     final_score = (
-        class_change_score * SCORING_WEIGHTS["class_change"]
-        + form_trend_score * SCORING_WEIGHTS["form_trend"]
-        + spell_prep_score * SCORING_WEIGHTS["spell_prep"]
-        + last10_score * SCORING_WEIGHTS["recent_form_last10"]
-        + win_place_score * SCORING_WEIGHTS["win_place"]
-        + track_score * SCORING_WEIGHTS["track_record"]
-        + distance_score * SCORING_WEIGHTS["distance_record"]
-        + track_distance_score * SCORING_WEIGHTS["track_distance_record"]
-        + condition_score * SCORING_WEIGHTS["track_condition_record"]
-        + trainer_score * SCORING_WEIGHTS["trainer_a2e"]
-        + jockey_score * SCORING_WEIGHTS["jockey_a2e"]
-        + trainer_jockey_score * SCORING_WEIGHTS["trainer_jockey_a2e_combo"]
-        + barrier_score * SCORING_WEIGHTS["barrier"]
-        + weight_score * SCORING_WEIGHTS["weight_carried"]
-        + market_score * SCORING_WEIGHTS["market_price"]
-        + speed_score * SCORING_WEIGHTS["speed_rating"]
+        class_change_score * weights["class_change"]
+        + form_trend_score * weights["form_trend"]
+        + spell_prep_score * weights["spell_prep"]
+        + last10_score * weights["recent_form_last10"]
+        + win_place_score * weights["win_place"]
+        + track_score * weights["track_record"]
+        + distance_score * weights["distance_record"]
+        + track_distance_score * weights["track_distance_record"]
+        + condition_score * weights["track_condition_record"]
+        + trainer_score * weights["trainer_a2e"]
+        + jockey_score * weights["jockey_a2e"]
+        + trainer_jockey_score * weights["trainer_jockey_a2e_combo"]
+        + barrier_score * weights["barrier"]
+        + weight_score * weights["weight_carried"]
+        + market_score * weights["market_price"]
+        + speed_score * weights["speed_rating"]
     )
 
     final_score = round(clamp(final_score), 1)
@@ -702,7 +672,7 @@ def score_runner(
             "weighted_component_scores": weighted_breakdown,
             "final_score": final_score,
             "confidence": confidence,
-            "scoring_weights": SCORING_WEIGHTS,
+            "scoring_weights": _scoring_weights(),
         "active_weight_set_version": get_active_weight_set_version(),
         },
     }
@@ -1599,7 +1569,7 @@ def condition_track_bias(track_condition: str) -> str:
     return "Neutral"
 
 
-def predict_from_form_data(
+def _predict_from_form_data_bound(
     form_data: Dict[str, Any],
     meeting_id: Optional[int] = None,
     condition_data: Optional[Dict[str, Any]] = None,
@@ -1658,11 +1628,11 @@ def predict_from_form_data(
             "ratings_merge": ratings_merge,
             "meeting_metadata_merge": meeting_metadata_merge,
             "scratchings_merge": scratchings_merge,
-            "scoring_weights": SCORING_WEIGHTS,
+            "scoring_weights": _scoring_weights(),
         "active_weight_set_version": get_active_weight_set_version(),
             "pf_ai_strategy": PF_AI_STRATEGY,
             "factor_capture": {
-                "version": "2.23.0",
+                "version": "2.23.1",
                 "capture_scope": "native_full_field",
                 "status": "not_available",
                 "runner_count": 0,
@@ -1727,7 +1697,7 @@ def predict_from_form_data(
         "ratings_merge": ratings_merge,
         "meeting_metadata_merge": meeting_metadata_merge,
         "scratchings_merge": scratchings_merge,
-        "scoring_weights": SCORING_WEIGHTS,
+        "scoring_weights": _scoring_weights(),
         "active_weight_set_version": get_active_weight_set_version(),
         "pf_ai_strategy": PF_AI_STRATEGY,
         "eligible_race_count": len(eligible_races),
@@ -1768,7 +1738,7 @@ def predict_from_form_data(
             ),
         },
         "factor_capture": {
-            "version": "2.23.0",
+            "version": "2.23.1",
             "capture_scope": "native_full_field",
             "status": "captured",
             "runner_count": len(all_ranked),
@@ -1810,6 +1780,21 @@ def predict_from_form_data(
     }
 
 
+def predict_from_form_data(form_data: Dict[str, Any], meeting_id: Optional[int]=None,
+                           condition_data: Optional[Dict[str, Any]]=None,
+                           ratings_data: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
+    started = time.perf_counter()
+    row = get_active_weight_row()
+    token = _SCORING_CONTEXT.set((row["model_version"], engine_weights(row["weights_json"])))
+    elapsed = round(time.perf_counter() - started, 4)
+    try:
+        result = _predict_from_form_data_bound(form_data, meeting_id, condition_data, ratings_data)
+        result.setdefault("timings", {})["active_weights_seconds"] = elapsed
+        return result
+    finally:
+        _SCORING_CONTEXT.reset(token)
+
+
 def predict_meeting_from_punting_form(
     meeting_id: int,
     race_number: int = 0,
@@ -1817,10 +1802,6 @@ def predict_meeting_from_punting_form(
 ) -> Dict[str, Any]:
     timings: Dict[str, float] = {}
     total_started = time.perf_counter()
-
-    stage_started = time.perf_counter()
-    refresh_active_scoring_weights()
-    timings["active_weights_seconds"] = round(time.perf_counter() - stage_started, 4)
 
     stage_started = time.perf_counter()
     raw_response = get_meeting_form(meeting_id=meeting_id, race_number=race_number, runs=runs)

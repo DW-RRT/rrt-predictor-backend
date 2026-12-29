@@ -3,13 +3,16 @@ from datetime import datetime, timezone
 import json, os, uuid
 
 from database import execute_sql, fetch_all, fetch_one
+from rrt_weight_management import get_active_weight_row, normalise_weights
+from rrt_weight_evaluation import load_evaluation_rows
+from factor_analysis import get_native_weight_factor_report
 from factor_analysis import get_factor_effectiveness_report
 from adaptive_weight_recommendations import get_weight_recommendations
 from simulator_engine import run_weight_simulation
 from selection_intelligence import run_selection_intelligence_analysis
 
-LEARNING_VERSION = "2.23.0"
-MODEL_VERSION = "2.23.0"
+LEARNING_VERSION = "2.23.1"
+MODEL_VERSION = "2.23.1"
 AUTO_PROMOTION_ENABLED = False  # Promotion is controlled by promotion_engine.py; default deployment mode is shadow.
 MIN_NATIVE_RACES = int(os.getenv("RRT_PROMOTION_MIN_NATIVE_RACES", "150"))
 MIN_COMPLETED_RUNNERS = int(os.getenv("RRT_PROMOTION_MIN_COMPLETED_RUNNERS", "1200"))
@@ -33,41 +36,16 @@ def _i(v: Any, d: int=0)->int:
     except Exception: return d
 
 def _active_weight_row()->Dict[str,Any]:
-    return fetch_one("SELECT model_version,weights_json,activated_at FROM rrt_model_weight_sets WHERE status='Active' ORDER BY activated_at DESC NULLS LAST,created_at DESC LIMIT 1;") or {}
+    return get_active_weight_row()
 
 def _normalise(weights: Dict[str,Any])->Dict[str,float]:
-    clean={k:max(0.0,_f(v)) for k,v in weights.items()}
-    total=sum(clean.values())
-    if total<=0: raise ValueError("Proposed weights total must be positive.")
-    scaled={k:round(v*100.0/total,2) for k,v in clean.items()}
-    delta=round(100.0-sum(scaled.values()),2)
-    if scaled: scaled[max(scaled,key=scaled.get)]=round(scaled[max(scaled,key=scaled.get)]+delta,2)
-    return scaled
+    return normalise_weights(weights)
 
-def _candidate(weight_report: Dict[str,Any], factor_report: Optional[Dict[str,Any]]=None)->Dict[str,float]:
-    current=dict(weight_report.get("current_model_weights") or {})
-    current.setdefault("speed", 0.0)
-    for factor in ("class_change", "form_trend", "spell_prep"):
-        current.setdefault(factor, 0.0)
+def _candidate(weight_report: Dict[str,Any], factor_report=None)->Dict[str,float]:
+    current=dict(weight_report["current_model_weights"])
     for r in weight_report.get("recommendations") or []:
-        current[str(r.get("factor"))]=_f(r.get("recommended_weight"),_f(current.get(str(r.get("factor")))))
-
-    speed_row = next((row for row in ((factor_report or {}).get("factors") or []) if str(row.get("factor") or "").strip().lower()=="speed"), None)
-    if speed_row:
-        current_speed=_f(current.get("speed"))
-        combined=_f(speed_row.get("combined_predictive_score"))
-        winner_gap=_f(speed_row.get("winner_gap"))
-        place_gap=_f(speed_row.get("place_gap"))
-        confidence=str(speed_row.get("confidence") or "")
-        dataset_confidence=str(((factor_report or {}).get("dataset") or {}).get("confidence") or "")
-        recommended_speed=current_speed
-        if dataset_confidence not in {"Low","Early"} and confidence!="Low":
-            if combined>=0.18 and winner_gap>5 and place_gap>3: recommended_speed=current_speed+2.0
-            elif combined>=0.10 and (winner_gap>3 or place_gap>2): recommended_speed=current_speed+1.0
-            elif combined<=-0.08 and winner_gap<0 and place_gap<0: recommended_speed=max(0.0,current_speed-2.0)
-            elif abs(combined)<0.05: recommended_speed=max(0.0,current_speed-1.0)
-        current["speed"]=recommended_speed
-    return _normalise(current)
+        current[str(r["factor"])]=r["recommended_weight"]
+    return normalise_weights(current)
 
 
 NEW_FACTORS = ("class_change", "form_trend", "spell_prep")
@@ -84,13 +62,13 @@ def _new_factor_report()->Dict[str,Any]:
                    ROUND(AVG(score) FILTER (WHERE actual_position=1)::numeric,2) AS winner_average_score
             FROM (
                 SELECT actual_position, 'class_change' AS factor, class_change_score AS score
-                FROM rrt_runner_factor_snapshots WHERE model_version='2.23.0'
+                FROM rrt_runner_factor_snapshots WHERE model_version IN ('2.23.0','2.23.1')
                 UNION ALL
                 SELECT actual_position, 'form_trend', form_trend_score
-                FROM rrt_runner_factor_snapshots WHERE model_version='2.23.0'
+                FROM rrt_runner_factor_snapshots WHERE model_version IN ('2.23.0','2.23.1')
                 UNION ALL
                 SELECT actual_position, 'spell_prep', spell_prep_score
-                FROM rrt_runner_factor_snapshots WHERE model_version='2.23.0'
+                FROM rrt_runner_factor_snapshots WHERE model_version IN ('2.23.0','2.23.1')
             ) x GROUP BY factor ORDER BY factor;
         """)
         found = {str(row.get('factor')): row for row in rows}
@@ -105,7 +83,7 @@ def _new_factor_report()->Dict[str,Any]:
 def _dataset()->Dict[str,Any]:
     row=fetch_one("""SELECT COUNT(*) AS runner_rows, COUNT(*) FILTER (WHERE actual_position IS NOT NULL) AS completed_runner_rows,
         COUNT(DISTINCT meeting_id) AS meeting_count,
-        COUNT(DISTINCT (meeting_id::text||'|'||COALESCE(race_number::text,''))) FILTER (WHERE actual_position IS NOT NULL AND model_version IN ('2.18.3','2.18.4','2.19.0','2.19.1','2.19.2','2.19.3','2.19.4','2.19.5a','2.19.5b','2.19.6','2.20.0','2.20.0a','2.20.1','2.21.0','2.22.0','2.22.1','2.22.2','2.23.0')) AS native_completed_races,
+        COUNT(DISTINCT (meeting_id::text||'|'||COALESCE(race_number::text,''))) FILTER (WHERE actual_position IS NOT NULL AND model_version IN ('2.18.3','2.18.4','2.19.0','2.19.1','2.19.2','2.19.3','2.19.4','2.19.5a','2.19.5b','2.19.6','2.20.0','2.20.0a','2.20.1','2.21.0','2.22.0','2.22.1','2.22.2','2.23.0','2.23.1')) AS native_completed_races,
         MIN(meeting_date) AS first_meeting_date, MAX(meeting_date) AS latest_meeting_date FROM rrt_runner_factor_snapshots;""") or {}
     return {"source":"historical_factor_analysis_plus_native_capture","runner_rows":_i(row.get("runner_rows")),"completed_runner_rows":_i(row.get("completed_runner_rows")),"meeting_count":_i(row.get("meeting_count")),"native_completed_races":_i(row.get("native_completed_races")),"first_meeting_date":row.get("first_meeting_date"),"latest_meeting_date":row.get("latest_meeting_date"),"historical_learning_retained":True,"native_full_field_capture_active":True}
 
@@ -129,28 +107,20 @@ def _gate(dataset:Dict[str,Any], simulation:Dict[str,Any])->Dict[str,Any]:
     consecutive=_recent_ready_cycles()+1 if ready else 0
     return {"decision":"Ready for Production" if ready else "Monitor","checks":checks,"thresholds":{"min_native_races":MIN_NATIVE_RACES,"min_completed_runners":MIN_COMPLETED_RUNNERS,"min_overall_improvement":MIN_OVERALL_IMPROVEMENT,"min_top_win_improvement":MIN_TOP_WIN_IMPROVEMENT,"max_each_way_degradation":MAX_EACH_WAY_DEGRADATION,"min_stability_index":MIN_STABILITY_INDEX,"required_ready_cycles":REQUIRED_READY_CYCLES},"consecutive_ready_cycles":consecutive,"promotion_authorised":ready and consecutive>=REQUIRED_READY_CYCLES and AUTO_PROMOTION_ENABLED}
 
-def _promote(cycle_id:str, current:Dict[str,Any], proposed:Dict[str,float], gate:Dict[str,Any])->Dict[str,Any]:
-    promotion_id=f"promote-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
-    new_id=f"2.20.0a-auto-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-    execute_sql("UPDATE rrt_model_weight_sets SET status='Rollback' WHERE status='Active';")
-    execute_sql("""INSERT INTO rrt_model_weight_sets(model_version,status,weights_json,source,notes,activated_at,promoted_by_cycle_id,promotion_evidence_json,automatic_promotion)
-       VALUES(%s,'Active',%s::jsonb,'Adaptive Learning','Automatically promoted after all v2.20.0a safety gates passed.',NOW(),%s,%s::jsonb,TRUE);""",
-       (new_id,json.dumps(proposed),cycle_id,json.dumps(gate,default=str)))
-    execute_sql("""INSERT INTO rrt_weight_promotion_audit(promotion_id,cycle_id,from_weight_set,to_weight_set,decision,gate_json,previous_weights_json,proposed_weights_json,applied)
-       VALUES(%s,%s,%s,%s,'Promoted',%s::jsonb,%s::jsonb,%s::jsonb,TRUE);""",
-       (promotion_id,cycle_id,current.get("model_version"),new_id,json.dumps(gate,default=str),json.dumps(current.get("weights_json") or {}),json.dumps(proposed)))
-    return {"applied":True,"promotion_id":promotion_id,"from_weight_set":current.get("model_version"),"to_weight_set":new_id,"weights":proposed}
+def _promote(*args, **kwargs):
+    raise RuntimeError("Only the transactional Promotion Controller can activate production weights.")
 
-def run_adaptive_learning_cycle(cycle_name:str="v2.23.0 autonomous adaptive learning cycle",save_result:bool=True)->Dict[str,Any]:
+def run_adaptive_learning_cycle(cycle_name:str="v2.23.1 autonomous adaptive learning cycle",save_result:bool=True)->Dict[str,Any]:
     """Generate and store the adaptive candidate without directly changing production weights.
 
-    v2.23.0 separates candidate generation from promotion. When autonomous control is
+    v2.23.1 separates candidate generation from promotion. When autonomous control is
     enabled, main.py passes the completed learning cycle to the Promotion Controller,
     which evaluates it through Simulator and Replay. The manual promotion endpoint is
     retained for diagnostics and controlled re-evaluation.
     """
     try:
-      factors=get_factor_effectiveness_report(); weights=get_weight_recommendations(); dataset=_dataset()
+      current=_active_weight_row(); native_rows=load_evaluation_rows()
+      factors=get_factor_effectiveness_report(); weights=get_weight_recommendations(get_native_weight_factor_report(native_rows),current["weights_json"]); dataset=_dataset()
       if isinstance(factors, dict):
         factors["sixteen_factor_supplement"] = _new_factor_report()
         factors["factor_count"] = 16
@@ -163,15 +133,14 @@ def run_adaptive_learning_cycle(cycle_name:str="v2.23.0 autonomous adaptive lear
         weights["recommendation_version"] = LEARNING_VERSION
         weights["analysis_only"] = True
         weights["prediction_model_changed"] = False
-        weights["safety_note"] = f"v2.23.0 creates an adaptive candidate only. Promotion is evaluated separately by the Promotion Controller in {PROMOTION_MODE} mode."
+        weights["safety_note"] = f"v2.23.1 creates an adaptive candidate only. Promotion is evaluated separately by the Promotion Controller in {PROMOTION_MODE} mode."
       if not factors.get("success") or not weights.get("success"):
         return {"success":False,"learning_version":LEARNING_VERSION,"factor_report":factors,"weight_report":weights}
-      selection=run_selection_intelligence_analysis(save_result=True)
+      selection=run_selection_intelligence_analysis(save_result=save_result)
       proposed=_candidate(weights, factors)
-      sim=run_weight_simulation(test_weights=proposed,simulation_name="v2.23.0 adaptive candidate preview",notes="Candidate preview only; final promotion validation also requires Replay.",save_result=True,simulation_group="v2.23.0 adaptive-preview")
+      sim=run_weight_simulation(test_weights=proposed,simulation_name="v2.23.1 adaptive candidate preview",notes="Candidate preview only; final promotion validation also requires Replay.",save_result=save_result,simulation_group="v2.23.1 adaptive-preview",_preloaded_rows=native_rows,_baseline_weights=current["weights_json"])
       cycle_id=f"learn-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
-      current=_active_weight_row()
-      result={"success":True,"provider":"PostgreSQL","learning_version":LEARNING_VERSION,"model_version":MODEL_VERSION,"cycle_id":cycle_id,"cycle_name":cycle_name,"generated_at":datetime.now(timezone.utc).isoformat(),"analysis_only":True,"weights_changed_by_this_cycle":False,"production_weights_active":True,"automatic_weight_changes_enabled":AUTOMATIC_WEIGHT_CHANGES_ENABLED,"promotion_controller":PROMOTION_MODE,"historical_learning_retained":True,"reconstructed_full_field_history_required":False,"native_full_field_capture_active":True,"dataset":dataset,"active_weight_set_before_cycle":current,"proposed_weights":proposed,"factor_report":factors,"weight_report":weights,"simulation_report":sim,"selection_report":selection,"promotion_gate":{"decision":"Pending Promotion Controller","promotion_authorised":False},"promotion":{"applied":False,"reason":"Candidate generation is complete. Autonomous control will pass this cycle to the Promotion Controller; /api/model/run-promotion-cycle remains available for controlled manual re-evaluation."},"safety_note":f"v2.23.0 learning generates candidates only. Promotion is handled separately by promotion_engine.py in {PROMOTION_MODE} mode; production weights change only when the Promotion Controller authorises and applies a candidate."}
+      result={"success":True,"provider":"PostgreSQL","learning_version":LEARNING_VERSION,"model_version":MODEL_VERSION,"cycle_id":cycle_id,"cycle_name":cycle_name,"generated_at":datetime.now(timezone.utc).isoformat(),"analysis_only":True,"weights_changed_by_this_cycle":False,"production_weights_active":True,"automatic_weight_changes_enabled":AUTOMATIC_WEIGHT_CHANGES_ENABLED,"promotion_controller":PROMOTION_MODE,"historical_learning_retained":True,"reconstructed_full_field_history_required":False,"native_full_field_capture_active":True,"dataset":dataset,"active_weight_set_before_cycle":current,"proposed_weights":proposed,"factor_report":factors,"weight_report":weights,"simulation_report":sim,"selection_report":selection,"promotion_gate":{"decision":"Pending Promotion Controller","promotion_authorised":False},"promotion":{"applied":False,"reason":"Candidate generation is complete. Autonomous control will pass this cycle to the Promotion Controller; /api/model/run-promotion-cycle remains available for controlled manual re-evaluation."},"safety_note":f"v2.23.1 learning generates candidates only. Promotion is handled separately by promotion_engine.py in {PROMOTION_MODE} mode; production weights change only when the Promotion Controller authorises and applies a candidate."}
       if save_result:
         execute_sql("""INSERT INTO rrt_learning_cycles(cycle_id,cycle_name,learning_version,model_version,dataset_json,factor_report_json,weight_report_json,simulation_report_json,selection_report_json,recommendations_json,cycle_json)
           VALUES(%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb);""",

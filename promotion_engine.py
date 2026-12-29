@@ -1,20 +1,24 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
+import math
 from typing import Any, Dict, Optional
 import json
 import os
 import uuid
 
 from database import execute_sql, fetch_all, fetch_one
+from rrt_weight_management import get_active_weight_row, normalise_weights, validate_weights, promote_weights
+from rrt_weight_evaluation import load_evaluation_rows
+from factor_analysis import get_native_weight_factor_report
 from adaptive_weight_recommendations import get_weight_recommendations
 from factor_analysis import get_factor_effectiveness_report
 from replay_engine import run_historical_replay
 from selection_intelligence import run_selection_intelligence_analysis
 from simulator_engine import run_weight_simulation
 
-PROMOTION_VERSION = "2.23.0"
-MODEL_VERSION = "2.23.0"
+PROMOTION_VERSION = "2.23.1"
+MODEL_VERSION = "2.23.1"
 
 PROMOTION_MODE = os.getenv("RRT_PROMOTION_MODE", "shadow").strip().lower()
 if PROMOTION_MODE not in {"off", "shadow", "live"}:
@@ -47,29 +51,11 @@ def _int(value: Any, default: int = 0) -> int:
 
 
 def _normalise(weights: Dict[str, Any]) -> Dict[str, float]:
-    cleaned = {str(key): max(0.0, _float(value)) for key, value in weights.items()}
-    total = sum(cleaned.values())
-    if total <= 0:
-        raise ValueError("Candidate weights must have a positive total.")
-    scaled = {key: round(value * 100.0 / total, 2) for key, value in cleaned.items()}
-    delta = round(100.0 - sum(scaled.values()), 2)
-    if scaled:
-        largest = max(scaled, key=scaled.get)
-        scaled[largest] = round(scaled[largest] + delta, 2)
-    return scaled
+    return normalise_weights(weights)
 
 
 def _active_weight_row() -> Dict[str, Any]:
-    return fetch_one(
-        """
-        SELECT model_version, status, weights_json, source, notes, activated_at,
-               automatic_promotion, promoted_by_cycle_id
-        FROM rrt_model_weight_sets
-        WHERE status = 'Active'
-        ORDER BY activated_at DESC NULLS LAST, created_at DESC
-        LIMIT 1;
-        """
-    ) or {}
+    return get_active_weight_row()
 
 
 def _dataset_summary() -> Dict[str, Any]:
@@ -95,71 +81,35 @@ def _dataset_summary() -> Dict[str, Any]:
     }
 
 
-def _candidate_weights(
-    weight_report: Dict[str, Any],
-    active_weights: Dict[str, Any],
-    factor_report: Optional[Dict[str, Any]] = None,
-) -> Dict[str, float]:
-    candidate = {key: float(active_weights.get(key, 0.0)) for key in ("last10", "win_place", "track_record", "distance_record", "track_distance", "track_condition", "trainer", "jockey", "trainer_jockey", "barrier", "weight", "market", "speed", "class_change", "form_trend", "spell_prep")}
-    for recommendation in weight_report.get("recommendations") or []:
-        factor = str(recommendation.get("factor") or "").strip()
-        if factor and recommendation.get("recommended_weight") is not None:
-            candidate[factor] = _float(recommendation.get("recommended_weight"), _float(candidate.get(factor)))
-
-    # v2.23.0: Speed is an active production factor and is eligible for the same
-    # evidence-based adaptive thresholds as the other factors. This closes the
-    # legacy hold-at-10 path without bypassing Simulator/Replay/promotion gates.
-    speed_row = next(
-        (row for row in ((factor_report or {}).get("factors") or [])
-         if str(row.get("factor") or "").strip().lower() == "speed"),
-        None,
-    )
-    if speed_row:
-        current_speed = _float(active_weights.get("speed"), 0.0)
-        combined = _float(speed_row.get("combined_predictive_score"))
-        winner_gap = _float(speed_row.get("winner_gap"))
-        place_gap = _float(speed_row.get("place_gap"))
-        confidence = str(speed_row.get("confidence") or "")
-        dataset_confidence = str(((factor_report or {}).get("dataset") or {}).get("confidence") or "")
-        recommended_speed = current_speed
-        if dataset_confidence not in {"Low", "Early"} and confidence != "Low":
-            if combined >= 0.18 and winner_gap > 5 and place_gap > 3:
-                recommended_speed = current_speed + 2.0
-            elif combined >= 0.10 and (winner_gap > 3 or place_gap > 2):
-                recommended_speed = current_speed + 1.0
-            elif combined <= -0.08 and winner_gap < 0 and place_gap < 0:
-                recommended_speed = max(0.0, current_speed - 2.0)
-            elif abs(combined) < 0.05:
-                recommended_speed = max(0.0, current_speed - 1.0)
-        candidate["speed"] = recommended_speed
-    else:
-        candidate.setdefault("speed", _float(active_weights.get("speed"), 0.0))
-
-    return _normalise(candidate)
+def _candidate_weights(weight_report,active_weights,factor_report=None):
+    candidate=validate_weights(active_weights)
+    if not weight_report.get("success"):
+        raise RuntimeError("Weight recommendation report failed.")
+    for r in weight_report.get("recommendations") or []:
+        candidate[str(r["factor"])]=r["recommended_weight"]
+    return normalise_weights(candidate)
 
 
-def _recent_shadow_passes(active_version=None, candidate_weights=None) -> int:
-    required_previous = max(0, REQUIRED_SHADOW_PASSES - 1)
-    if required_previous == 0:
-        return 0
-    rows = fetch_all(
-        """
-        SELECT decision, from_weight_set, proposed_weights_json, gate_json
-        FROM rrt_weight_promotion_audit
-        ORDER BY created_at DESC
-        LIMIT %s;
-        """,
-        (required_previous,),
-    )
-    consecutive = 0
+def _recent_shadow_passes(active_version=None,candidate_weights=None,fingerprint=None,latest_date=None):
+    required_previous=max(0,REQUIRED_SHADOW_PASSES-1)
+    if not required_previous: return 0
+    rows=fetch_all("""SELECT decision,from_weight_set,proposed_weights_json,gate_json
+        FROM rrt_weight_promotion_audit ORDER BY created_at DESC,id DESC LIMIT %s;""",(max(required_previous*10,20),))
+    seen={fingerprint}
+    consecutive=0
+    last_date=str(latest_date or "")
     for row in rows:
-        if (row.get("decision") != "Approved-Shadow" or row.get("from_weight_set") != active_version or row.get("proposed_weights_json") != candidate_weights or not (row.get("gate_json") or {}).get("passed")):
+        gate=row.get("gate_json") or {}
+        if row.get("decision")!="Approved-Shadow" or row.get("from_weight_set")!=active_version or row.get("proposed_weights_json")!=candidate_weights or not gate.get("passed"):
             break
-        consecutive += 1
+        previous=gate.get("holdout_fingerprint")
+        previous_date=str(gate.get("holdout_last_date") or "")
+        if not previous or not previous_date: break
+        if previous in seen or previous_date>=last_date: continue
+        consecutive+=1;seen.add(previous);last_date=previous_date
+        if consecutive>=required_previous: break
     return consecutive
 
-
-from simulator_engine import needs_new_factors
 
 def _gate(dataset: Dict[str, Any], simulation: Dict[str, Any], replay: Dict[str, Any], active_version=None, candidate_weights=None) -> Dict[str, Any]:
     simulation_improvement = simulation.get("improvement") or {}
@@ -169,6 +119,11 @@ def _gate(dataset: Dict[str, Any], simulation: Dict[str, Any], replay: Dict[str,
     sd = simulation.get("dataset") or {}
     rd = replay.get("dataset") or {}
     checks = {
+        "prospective_holdout": bool(dataset.get("prospective_holdout")),
+        "minimum_distinct_holdout_dates": _int(sd.get("distinct_dates"))>=10,
+        "complete_16_factor_evaluations": sd.get("strict_new_factors") is True and rd.get("strict_new_factors") is True,
+        "exact_evaluated_weights": simulation.get("test_weights")==candidate_weights and replay.get("candidate_weights")==candidate_weights and simulation.get("current_weights")==replay.get("production_weights"),
+        "candidate_changes_weights": candidate_weights!=simulation.get("current_weights"),
         "successful_comparable_evaluations": bool(simulation.get("success") and replay.get("success") and sd.get("fingerprint") and sd.get("fingerprint") == rd.get("fingerprint") and sd.get("race_count") == rd.get("race_count") and sd.get("completed_runner_rows") == rd.get("runner_count")),
         "minimum_native_races": dataset.get("native_completed_races", 0) >= MIN_NATIVE_RACES,
         "minimum_completed_runners": dataset.get("completed_runner_rows", 0) >= MIN_COMPLETED_RUNNERS,
@@ -186,9 +141,12 @@ def _gate(dataset: Dict[str, Any], simulation: Dict[str, Any], replay: Dict[str,
     }
     required_sim = ("overall_accuracy", "top1_win_strike_rate", "top4_winner_coverage_rate", "top5_winner_coverage_rate", "each_way_strike_rate", "roughie_strike_rate")
     required_replay = ("top1_win_strike_rate", "top4_win_strike_rate", "top5_win_strike_rate", "roughie_win_strike_rate")
-    checks["complete_metrics"] = all(simulation_improvement.get(k) is not None for k in required_sim) and all(replay_improvement.get(k) is not None for k in required_replay) and sensitivity.get("prediction_stability_index") is not None
+    def valid_metric(v):
+        try: return v is not None and math.isfinite(float(v))
+        except (TypeError, ValueError): return False
+    checks["complete_metrics"] = all(valid_metric(simulation_improvement.get(k)) for k in required_sim) and all(valid_metric(replay_improvement.get(k)) for k in required_replay) and valid_metric(sensitivity.get("prediction_stability_index"))
     passed = all(checks.values())
-    consecutive_passes = _recent_shadow_passes(active_version, candidate_weights) + 1 if passed else 0
+    consecutive_passes = _recent_shadow_passes(active_version,candidate_weights,sd.get("fingerprint"),sd.get("max_meeting_date")) + 1 if passed else 0
     live_authorised = (
         passed
         and consecutive_passes >= REQUIRED_SHADOW_PASSES
@@ -202,6 +160,8 @@ def _gate(dataset: Dict[str, Any], simulation: Dict[str, Any], replay: Dict[str,
 
     return {
         "decision": decision,
+        "holdout_fingerprint":sd.get("fingerprint"),
+        "holdout_last_date":sd.get("max_meeting_date"),
         "passed": passed,
         "promotion_mode": PROMOTION_MODE,
         "live_promotion_authorised": live_authorised,
@@ -210,6 +170,7 @@ def _gate(dataset: Dict[str, Any], simulation: Dict[str, Any], replay: Dict[str,
         "checks": checks,
         "thresholds": {
             "minimum_native_races": MIN_NATIVE_RACES,
+            "minimum_distinct_holdout_dates": 10,
             "minimum_completed_runners": MIN_COMPLETED_RUNNERS,
             "minimum_overall_improvement": MIN_OVERALL_IMPROVEMENT,
             "minimum_top1_improvement": MIN_TOP1_IMPROVEMENT,
@@ -235,7 +196,7 @@ def _save_candidate(
     if PROMOTION_MODE == "shadow" and gate.get("passed"):
         status = "Shadow-Approved"
     if gate.get("live_promotion_authorised"):
-        status = "Active"
+        status = "Approved-Pending-Promotion"
     execute_sql(
         """
         INSERT INTO rrt_model_candidates(
@@ -265,121 +226,79 @@ def _save_candidate(
     )
 
 
-def _promote(
-    candidate_id: str,
-    cycle_id: Optional[str],
-    active: Dict[str, Any],
-    candidate_weights: Dict[str, float],
-    gate: Dict[str, Any],
-) -> Dict[str, Any]:
-    new_weight_set = f"2.23.0-auto-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-    execute_sql("UPDATE rrt_model_weight_sets SET status='Archive' WHERE status='Rollback';")
-    execute_sql("UPDATE rrt_model_weight_sets SET status='Rollback' WHERE status='Active';")
-    execute_sql(
-        """
-        INSERT INTO rrt_model_weight_sets(
-            model_version, status, weights_json, source, notes, activated_at,
-            promoted_by_cycle_id, promotion_evidence_json, automatic_promotion
-        ) VALUES(%s,'Active',%s::jsonb,'v2.23.0 Promotion Controller',%s,NOW(),%s,%s::jsonb,TRUE);
-        """,
-        (
-            new_weight_set,
-            json.dumps(candidate_weights),
-            "Automatically promoted after Simulator, Replay, stability and non-degradation gates passed.",
-            cycle_id,
-            json.dumps(gate, default=str),
-        ),
-    )
-    execute_sql(
-        "UPDATE rrt_model_candidates SET status='Active', promoted_at=NOW() WHERE candidate_id=%s;",
-        (candidate_id,),
-    )
-    return {
-        "applied": True,
-        "from_weight_set": active.get("model_version"),
-        "to_weight_set": new_weight_set,
-        "rollback_available": True,
-    }
-
-
 def run_promotion_cycle(
     cycle_id: Optional[str] = None,
-    candidate_name: str = "v2.23.0 autonomous promotion candidate",
+    candidate_name: str = "v2.23.1 autonomous promotion candidate",
     save_result: bool = True,
 ) -> Dict[str, Any]:
     try:
         active = _active_weight_row()
-        active_weights = active.get("weights_json") or {}
-        if not active_weights:
-            return {"success": False, "promotion_version": PROMOTION_VERSION, "message": "No active production weight set found."}
-
-        factor_report = get_factor_effectiveness_report()
-        weight_report = get_weight_recommendations()
-        selection_report = run_selection_intelligence_analysis(save_result=True)
-        candidate_weights = _candidate_weights(weight_report, active_weights, factor_report)
-        dataset = _dataset_summary()
-        candidate_id = f"candidate-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
-
-        simulation = run_weight_simulation(
-            test_weights=candidate_weights,
-            simulation_name=candidate_name,
-            notes="v2.23.0 exact adaptive candidate evaluated by the promotion controller.",
-            save_result=True,
-            simulation_group="v2.23.0 promotion-controller",
-        )
-        replay = run_historical_replay(
-            replay_name=candidate_name,
-            test_weights=candidate_weights,
-            model_version=None,
-            save_result=True,
-            include_selections=False,
-        )
-        strict = needs_new_factors(active_weights, candidate_weights)
-        sd = simulation.get("dataset") or {}
-        rd = replay.get("dataset") or {}
-        evaluation_dataset = dict(dataset)
-        evaluation_dataset["native_completed_races"] = min(_int(sd.get("race_count")), _int(rd.get("race_count")))
-        evaluation_dataset["completed_runner_rows"] = min(_int(sd.get("completed_runner_rows")), _int(rd.get("runner_count")))
-        gate = _gate(evaluation_dataset, simulation, replay, active.get("model_version"), candidate_weights)
-        gate["checks"]["sixteen_factor_completed_runner_readiness"] = (not strict or (sd.get("strict_new_factors") is True and rd.get("strict_new_factors") is True and evaluation_dataset["native_completed_races"] >= MIN_NATIVE_RACES and evaluation_dataset["completed_runner_rows"] >= MIN_COMPLETED_RUNNERS))
-        gate["passed"] = all(gate["checks"].values())
-        if not gate["passed"]:
-            gate["live_promotion_authorised"] = False
-            gate["consecutive_shadow_passes"] = 0
-            gate["decision"] = "Controller-Off" if PROMOTION_MODE == "off" else "Rejected"
-        # All factors use the same automatic promotion mode and evidence gates.
-        gate["new_factor_live_enabled"] = PROMOTION_MODE == "live"
-
-        _save_candidate(candidate_id, cycle_id, active, candidate_weights, simulation, replay, gate)
-
-        promotion = {"applied": False, "reason": "Shadow evaluation only."}
-        if gate.get("live_promotion_authorised"):
-            promotion = _promote(candidate_id, cycle_id, active, candidate_weights, gate)
-
-        audit_id = f"promotion-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
-        execute_sql(
-            """
-            INSERT INTO rrt_weight_promotion_audit(
-                promotion_id, cycle_id, from_weight_set, to_weight_set, decision,
-                gate_json, previous_weights_json, proposed_weights_json, applied,
-                rollback_available, candidate_id, simulator_id, replay_id
-            ) VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s,TRUE,%s,%s,%s);
-            """,
-            (
-                audit_id,
-                cycle_id,
-                active.get("model_version"),
-                promotion.get("to_weight_set") or candidate_id,
-                gate.get("decision"),
-                json.dumps(gate, default=str),
-                json.dumps(active_weights),
-                json.dumps(candidate_weights),
-                bool(promotion.get("applied")),
-                candidate_id,
-                simulation.get("simulation_id"),
-                replay.get("replay_id"),
-            ),
-        )
+        active_weights=validate_weights(active["weights_json"])
+        activated=active.get("activated_at")
+        if activated is None:
+            raise RuntimeError("Active activation date missing.")
+        cutoff=activated.date() if hasattr(activated,"date") else date.fromisoformat(str(activated)[:10])
+        rows=load_evaluation_rows()
+        training=[r for r in rows if r["meeting_date"]<=cutoff]
+        # Future automatic candidates train on the fixed pre/activation-day
+        # cohort. Their evaluation uses only later native captures scored by
+        # this active set. Manual initial D activation is separate.
+        holdout=[r for r in rows if r["meeting_date"]>cutoff and r.get("model_version")==MODEL_VERSION
+                 and r.get("weight_set")==active["model_version"]]
+        if not training:
+            # Fresh installations only: split dates chronologically. Still
+            # require future dates, completed fields and independent holdout.
+            dates=sorted({r["meeting_date"] for r in holdout})
+            if len(dates)>=2:
+                cutoff=dates[max(0,int(len(dates)*.60)-1)]
+                training=[r for r in holdout if r["meeting_date"]<=cutoff]
+                holdout=[r for r in holdout if r["meeting_date"]>cutoff]
+        factor_report=get_native_weight_factor_report(training)
+        weight_report=get_weight_recommendations(factor_report,active_weights)
+        selection_report=run_selection_intelligence_analysis(save_result=save_result)
+        candidate_weights=_candidate_weights(weight_report,active_weights,factor_report)
+        dataset=_dataset_summary()
+        dataset.update({"training_runner_count":len(training),"training_cutoff":str(cutoff),
+                        "holdout_runner_count":len(holdout),"holdout_dates":len({r["meeting_date"] for r in holdout}),
+                        "prospective_holdout":bool(training and holdout and max(r["meeting_date"] for r in training)<min(r["meeting_date"] for r in holdout))})
+        candidate_id=f"candidate-{datetime.now(timezone.utc):%Y%m%d%H%M%S}-{uuid.uuid4().hex[:8]}"
+        simulation=run_weight_simulation(test_weights=candidate_weights,simulation_name=candidate_name,
+            notes="Held-out matched native post-activation races; race-level ranking proxy.",
+            save_result=save_result,simulation_group="v2.23.1 promotion-controller",
+            _preloaded_rows=holdout,_baseline_weights=active_weights)
+        replay=run_historical_replay(replay_name=candidate_name,test_weights=candidate_weights,
+            save_result=save_result,include_selections=False,_preloaded_rows=holdout,_baseline_weights=active_weights)
+        sd=simulation.get("dataset") or {};rd=replay.get("dataset") or {}
+        evaluation_dataset=dict(dataset)
+        evaluation_dataset["native_completed_races"]=min(_int(sd.get("race_count")),_int(rd.get("race_count")))
+        evaluation_dataset["completed_runner_rows"]=min(_int(sd.get("completed_runner_rows")),_int(rd.get("runner_count")))
+        gate=_gate(evaluation_dataset,simulation,replay,active["model_version"],candidate_weights)
+        if save_result and not (simulation.get("postgres_history") or {}).get("success"):
+            gate["checks"]["simulation_persisted"]=False
+            gate.update({"passed":False,"live_promotion_authorised":False,"consecutive_shadow_passes":0,
+                         "decision":"Rejected" if PROMOTION_MODE!="off" else "Controller-Off"})
+        gate["training_cutoff"]=str(cutoff)
+        gate["new_factor_live_enabled"]=PROMOTION_MODE=="live"
+        gate["evaluation_scope"]="Race-level diagnostics; not actual meeting category or ROI validation."
+        if not save_result:
+            gate["live_promotion_authorised"]=False
+            gate["decision"]="Analysis-Only"
+        audit_id=f"promotion-{datetime.now(timezone.utc):%Y%m%d%H%M%S}-{uuid.uuid4().hex[:8]}"
+        promotion={"applied":False,"reason":"Future candidate remains in evaluation; gate not authorised."}
+        if save_result:
+            _save_candidate(candidate_id,cycle_id,active,candidate_weights,simulation,replay,gate)
+            if gate.get("live_promotion_authorised"):
+                promotion=promote_weights(candidate_id,cycle_id,active,candidate_weights,gate,audit_id,
+                                          simulation.get("simulation_id"),replay.get("replay_id"))
+            else:
+                execute_sql("""INSERT INTO rrt_weight_promotion_audit(
+                    promotion_id,cycle_id,from_weight_set,to_weight_set,decision,gate_json,
+                    previous_weights_json,proposed_weights_json,applied,rollback_available,candidate_id,simulator_id,replay_id)
+                    VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,FALSE,TRUE,%s,%s,%s);""",
+                    (audit_id,cycle_id,active["model_version"],candidate_id,gate["decision"],json.dumps(gate,default=str),
+                     json.dumps(active_weights),json.dumps(candidate_weights),candidate_id,simulation.get("simulation_id"),replay.get("replay_id")))
+        else:
+            audit_id=None
 
         return {
             "success": True,
@@ -448,6 +367,7 @@ def get_promotion_status() -> Dict[str, Any]:
         "audit_summary": audit,
         "thresholds": {
             "minimum_native_races": MIN_NATIVE_RACES,
+            "minimum_distinct_holdout_dates": 10,
             "minimum_completed_runners": MIN_COMPLETED_RUNNERS,
             "minimum_overall_improvement": MIN_OVERALL_IMPROVEMENT,
             "minimum_top1_improvement": MIN_TOP1_IMPROVEMENT,

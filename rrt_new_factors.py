@@ -1,4 +1,4 @@
-"""RRT Predictor 2.23.0: pre-race Class Change, Form Trend and preparation factors.
+"""RRT Predictor 2.23.1: pre-race Class Change, Form Trend and preparation factors.
 
 Read-only batch history lookup; only runs strictly earlier than the target date.
 Missing evidence is neutral (50), not a favourable inference.
@@ -161,5 +161,7 @@ def load_historical_factor_profiles(races: List[Dict[str, Any]], meeting_date: A
                 'latest_run_date': str(history[0].get('run_date')) if history else None,
                 'cutoff_date': str(cutoff),
                 'source': 'rrt_horse_history_pre_race',
+                'prior_history_available': bool(history),
+                'neutral_score_note': 'A score of 50 can represent absent or neutral evidence; no favourable inference.',
             }
     return result
