@@ -66,7 +66,16 @@ def utc_instant(v, explicitly_utc_field=False):
         try:
             dt=datetime.fromisoformat(v.strip().replace("Z","+00:00"))
         except ValueError:
-            return None
+            if not explicitly_utc_field:
+                return None
+            for fmt in ("%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %I:%M %p"):
+                try:
+                    dt=datetime.strptime(v.strip(),fmt)
+                    break
+                except ValueError:
+                    continue
+            else:
+                return None
     else:
         return None
     if dt.tzinfo is None:

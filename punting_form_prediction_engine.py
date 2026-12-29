@@ -1203,91 +1203,65 @@ def merge_scratchings_into_form_data(
     form_data: Dict[str, Any],
     scratchings_data: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
+    from place_spread_engine import positive_int
     scratchings = (scratchings_data or {}).get("scratchings") or []
-    indexes = build_scratchings_indexes(scratchings)
-
-    total_runner_count = 0
-    form_scratched_count = 0
-    scratchings_matched_count = 0
-    excluded_scratchings = []
+    races = form_data.get("races") or []
+    matches = {}
+    absent = set()
+    unresolved = []
+    for scratching in scratchings:
+        rid = positive_int(scratching.get("race_id"))
+        rn = positive_int(scratching.get("race_no"))
+        tab = positive_int(scratching.get("tab_no"))
+        runner_id = positive_int(scratching.get("runner_id"))
+        candidates = [(i, r) for i, r in enumerate(races)
+                      if (rid or rn) and (not rid or positive_int(r.get("race_id")) == rid)
+                      and (not rn or positive_int(r.get("race_number")) == rn)]
+        if len(candidates) != 1 or not tab:
+            unresolved.append(scratching)
+            continue
+        i, race = candidates[0]
+        runners = race.get("runners") or []
+        found = [(j, r) for j, r in enumerate(runners) if positive_int(r.get("tab_number")) == tab]
+        if len(found) == 1 and (not runner_id or positive_int(found[0][1].get("runner_id")) == runner_id):
+            matches[(i, found[0][0])] = scratching
+        elif not found and race.get("_scratchings_official_field_verified") is True and not any(
+            runner_id and positive_int(r.get("runner_id")) == runner_id for r in runners
+        ):
+            absent.add((i, tab))
+        else:
+            unresolved.append(scratching)
     enriched_races = []
+    excluded = []
+    total = form_scratched = matched = 0
+    for i, race in enumerate(races):
+        enriched = []
+        for j, runner in enumerate(race.get("runners") or []):
+            total += 1
+            original = runner.get("scratched") is True
+            form_scratched += int(original)
+            scratching = matches.get((i, j))
+            matched += int(scratching is not None)
+            scratched = original or scratching is not None
+            if scratched:
+                excluded.append({"race_id": race.get("race_id"), "race_number": race.get("race_number"),
+                    "race_name": race.get("race_name"), "tab_number": runner.get("tab_number"),
+                    "runner_id": runner.get("runner_id"), "runner": runner.get("horse_name"),
+                    "track": (scratching or {}).get("track"), "scratching_time": (scratching or {}).get("time_stamp"),
+                    "deduction": (scratching or {}).get("deduction")})
+            enriched.append({**runner, "scratched": scratched, "scratchings_matched": scratching is not None,
+                             "scratching_details": scratching})
+        enriched_races.append({**race, "runners": enriched})
+    return {**form_data, "races": enriched_races, "scratchings_merge": {
+        "scratchings_success": bool((scratchings_data or {}).get("success")),
+        "scratchings_source": (scratchings_data or {}).get("source"),
+        "scratchings_matched_by": (scratchings_data or {}).get("matched_by"),
+        "scratchings_available_count": len(scratchings), "form_runner_count": total,
+        "form_scratched_count": form_scratched, "scratchings_matched_count": matched,
+        "scratchings_excluded_count": len(excluded), "scratchings_already_absent_count": len(absent),
+        "scratchings_unmatched_count": len(unresolved), "excluded_scratchings": excluded,
+    }}
 
-    for race in form_data.get("races") or []:
-        enriched_runners = []
-
-        race_id = str(race.get("race_id") or "").strip()
-        race_number = str(race.get("race_number") or "").strip()
-
-        for runner in race.get("runners") or []:
-            total_runner_count += 1
-
-            runner_id = str(runner.get("runner_id") or "").strip()
-            tab_number = str(runner.get("tab_number") or "").strip()
-
-            if runner.get("scratched") is True:
-                form_scratched_count += 1
-
-            scratching = None
-
-            if runner_id and runner_id != "0":
-                scratching = indexes["by_runner_id"].get(runner_id)
-
-            if not scratching and race_id and race_id != "0" and tab_number:
-                scratching = indexes["by_race_tab"].get(f"{race_id}|{tab_number}")
-
-            if not scratching and race_number and tab_number:
-                scratching = indexes["by_race_number_tab"].get(f"{race_number}|{tab_number}")
-
-            is_scratched = bool(runner.get("scratched") or scratching)
-
-            if scratching:
-                scratchings_matched_count += 1
-                excluded_scratchings.append(
-                    {
-                        "race_id": race.get("race_id"),
-                        "race_number": race.get("race_number"),
-                        "race_name": race.get("race_name"),
-                        "tab_number": runner.get("tab_number"),
-                        "runner_id": runner.get("runner_id"),
-                        "runner": runner.get("horse_name"),
-                        "track": scratching.get("track"),
-                        "scratching_time": scratching.get("time_stamp"),
-                        "deduction": scratching.get("deduction"),
-                    }
-                )
-
-            enriched_runners.append(
-                {
-                    **runner,
-                    "scratched": is_scratched,
-                    "scratchings_matched": bool(scratching),
-                    "scratching_details": scratching,
-                }
-            )
-
-        enriched_races.append(
-            {
-                **race,
-                "runners": enriched_runners,
-            }
-        )
-
-    return {
-        **form_data,
-        "races": enriched_races,
-        "scratchings_merge": {
-            "scratchings_success": bool((scratchings_data or {}).get("success")),
-            "scratchings_source": (scratchings_data or {}).get("source"),
-            "scratchings_matched_by": (scratchings_data or {}).get("matched_by"),
-            "scratchings_available_count": len(scratchings),
-            "form_runner_count": total_runner_count,
-            "form_scratched_count": form_scratched_count,
-            "scratchings_matched_count": scratchings_matched_count,
-            "scratchings_excluded_count": scratchings_matched_count + form_scratched_count,
-            "scratchings_unmatched_count": max(len(scratchings) - scratchings_matched_count, 0),
-            "excluded_scratchings": excluded_scratchings,
-        },
-    }
 
 def fetch_meeting_metadata(
     meeting_id: Optional[int],
@@ -1385,6 +1359,15 @@ def merge_meeting_metadata_into_form_data(
                     "weight_type": metadata.get("weight_type"),
                     "description": metadata.get("description"),
                     "race_metadata_source": "Punting Form Meeting API",
+                    "_scratchings_official_field_verified": bool(
+                        (meeting_metadata or {}).get("success") is True
+                        and race_id and race_id != "0"
+                        and race_id == str(metadata.get("race_id") or "").strip()
+                        and metadata.get("race_number")
+                        and metadata.get("runner_count") == len(race.get("runners") or [])
+                        and len({str(r.get("tab_number")) for r in race.get("runners") or []}) == len(race.get("runners") or [])
+                        and all(safe_int(r.get("tab_number")) > 0 for r in race.get("runners") or [])
+                    ),
                 }
             )
         else:
