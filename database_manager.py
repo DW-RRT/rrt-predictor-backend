@@ -3,9 +3,10 @@ import json
 
 from database import execute_sql, fetch_all, fetch_one, postgres_status
 from rrt_weight_management import apply_initial_weight_correction
+from place_spread_store import init_place_spread_schema, record_place_result_observation
 
 
-SCHEMA_VERSION = "2.23.1"
+SCHEMA_VERSION = "2.24.0"
 
 
 def init_postgres_schema() -> Dict[str, Any]:
@@ -481,12 +482,15 @@ def init_postgres_schema() -> Dict[str, Any]:
         execute_sql("CREATE INDEX IF NOT EXISTS ix_rrt_horse_history_identity ON rrt_horse_history(horse_id,horse_name,run_date DESC);")
         execute_sql("CREATE INDEX IF NOT EXISTS ix_rrt_strike_rate_type ON rrt_entity_strike_rates(entity_type,refreshed_at DESC);")
         weight_correction = apply_initial_weight_correction()
+        place_schema = init_place_spread_schema()
 
         return {
             "success": True,
             "provider": "PostgreSQL",
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": SCHEMA_VERSION if place_schema.get("success") else "2.23.1",
+            "target_schema_version": SCHEMA_VERSION,
             "weight_correction": weight_correction,
+            "place_spread_schema": place_schema,
             "message": "PostgreSQL schema initialised successfully with duplicate-safe indexes.",
             "tables": [
                 "rrt_model_versions",
@@ -511,13 +515,13 @@ def init_postgres_schema() -> Dict[str, Any]:
                 "rrt_horse_history",
                 "rrt_entity_strike_rates",
                 "rrt_profile_refresh_runs",
-            ],
+            ] + (place_schema.get("tables") or []),
             "indexes": [
                 "ux_rrt_prediction_latest",
                 "ux_rrt_results_latest",
                 "ux_rrt_performance_latest",
                 "ux_rrt_runner_factor_latest",
-            ],
+            ] + (place_schema.get("indexes") or []),
         }
 
     except Exception as error:
@@ -887,6 +891,14 @@ def save_results_snapshot(results_snapshot: Dict[str, Any]) -> Dict[str, Any]:
             ),
         )
 
+        # Strictly separate observation only. Missing Place settlement data
+        # cannot affect the original result save or autonomous processor.
+        try:
+            place_observation = record_place_result_observation(results_snapshot)
+            if not place_observation.get("success"):
+                print(f"RRT_PLACE_SPREAD_RESULT_CAPTURE_FAILED {place_observation.get('error')}",flush=True)
+        except Exception as error:
+            print(f"RRT_PLACE_SPREAD_RESULT_CAPTURE_FAILED {type(error).__name__}",flush=True)
         return {
             "success": True,
             "provider": "PostgreSQL",

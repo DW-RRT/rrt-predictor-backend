@@ -8,6 +8,10 @@ import asyncio
 from datetime import datetime
 from urllib.parse import quote
 import time
+from place_spread_engine import BACKEND_VERSION, SOURCE_STATUS, PAPER_SCENARIO_VERSION
+from place_spread_store import (ENABLED as PLACE_SPREAD_CAPTURE_ENABLED,
+    init_place_spread_schema, record_place_spread_review, record_place_result_observation,
+    place_spread_report, place_spread_meeting_status)
 
 from punting_form_client import (
     make_request,
@@ -160,7 +164,7 @@ from profile_cache_engine import (
 
 app = FastAPI(
     title="RRT Predictor Backend",
-    version="2.23.1",
+    version=BACKEND_VERSION,
 )
 
 app.add_middleware(
@@ -177,6 +181,7 @@ app.add_middleware(
 # ---------------------------------------------------------------------
 
 WEIGHT_CORRECTION_STATE: Dict[str, Any] = {"ready": False, "status": "pending"}
+PLACE_SPREAD_SCHEMA_STATE: Dict[str, Any] = {"ready": False, "status": "pending"}
 
 CACHE_TTL_SECONDS = 300
 CACHE: Dict[str, Dict[str, Any]] = {}
@@ -885,9 +890,9 @@ def root():
         "app": "RRT Predictor Backend",
         "status": "running",
         "source": "Stored Excel Database + TAB Web + Racing Australia",
-        "version": "2.23.1",
+        "version": BACKEND_VERSION,
         "app_version": "1.0.0",
-        "backend_version": "2.23.1",
+        "backend_version": BACKEND_VERSION,
         "model_version": "2.23.1",
     }
 
@@ -898,13 +903,22 @@ def health():
         "status": "ok",
         "source": "RRT Predictor Live Race Data",
         "provider": "Race Data API",
-        "version": "2.23.1",
+        "version": BACKEND_VERSION,
         "app_version": "1.0.0",
-        "backend_version": "2.23.1",
+        "backend_version": BACKEND_VERSION,
         "model_version": "2.23.1",
         "cache_ttl_seconds": 300,
         "weight_correction_ready": WEIGHT_CORRECTION_STATE["ready"],
-        "weight_correction_status": WEIGHT_CORRECTION_STATE["status"]
+        "weight_correction_status": WEIGHT_CORRECTION_STATE["status"],
+        "place_spread_engine_version": BACKEND_VERSION,
+        "place_spread_capture_enabled": PLACE_SPREAD_CAPTURE_ENABLED,
+        "place_spread_schema_ready": PLACE_SPREAD_SCHEMA_STATE["ready"],
+        "place_spread_status": "synthetic_paper_simulation" if PLACE_SPREAD_SCHEMA_STATE["ready"] and PLACE_SPREAD_CAPTURE_ENABLED else "paper_capture_unavailable",
+        "place_spread_market_type": "place",
+        "place_spread_pricing_scenario": PAPER_SCENARIO_VERSION,
+        "place_spread_verified_quote_status": SOURCE_STATUS,
+        "place_spread_paper_enabled": bool(PLACE_SPREAD_SCHEMA_STATE["ready"] and PLACE_SPREAD_CAPTURE_ENABLED),
+        "place_spread_verified_selections_enabled": False
     }
 
 
@@ -991,6 +1005,9 @@ def api_route_check():
         "/api/profiles/trainers/top": True,
         "/api/profiles/jockeys/top": True,
         "/api/profiles/entity": True,
+        "/api/bet-spreads/status": True,
+        "/api/bet-spreads/report": True,
+        "/api/bet-spreads/meeting": True,
     }
 
     route_availability = {
@@ -1001,11 +1018,11 @@ def api_route_check():
     return {
         "success": all(route_availability.values()),
         "app": "RRT Predictor Backend",
-        "version": "2.23.1",
+        "version": BACKEND_VERSION,
         "app_version": "1.0.0",
-        "backend_version": "2.23.1",
+        "backend_version": BACKEND_VERSION,
         "model_version": "2.23.1",
-        "database_schema_version": "2.23.1",
+        "database_schema_version": BACKEND_VERSION,
         "required_routes": route_availability,
         "postgres_routes_available": all(
             route_availability.get(route)
@@ -1106,6 +1123,8 @@ def api_route_check():
                 "/api/adaptive-learning/summary",
             ]
         ),
+        "place_spread_routes_available": all(route_availability.get(route) for route in
+            ("/api/bet-spreads/status", "/api/bet-spreads/report", "/api/bet-spreads/meeting")),
         "historical_import_available": route_availability.get("/api/import-historical-performance"),
         "registered_route_count": len(registered_routes),
         "registered_routes": registered_routes,
@@ -1159,6 +1178,9 @@ def api_postgres_init():
     result=init_postgres_schema()
     WEIGHT_CORRECTION_STATE.update({"ready":bool(result.get("success")),
         "status":"ready" if result.get("success") else "blocked"})
+    spread_schema=result.get("place_spread_schema") or {}
+    PLACE_SPREAD_SCHEMA_STATE.update({"ready":bool(spread_schema.get("success")),
+        "status":"ready" if spread_schema.get("success") else "blocked"})
     return result
 
 
@@ -2784,6 +2806,14 @@ def _process_single_meeting_results(
 
     if str(simplified_results.get("meeting_id")) != str(meeting_id):
         return {"success":False,"status":"meeting_id_mismatch"}
+    # Record partial selected-race observations even if an unrelated race has
+    # not completed; original processor completeness gate remains untouched.
+    try:
+        place_observation=record_place_result_observation(simplified_results)
+        if not place_observation.get("success"):
+            print(f"RRT_PLACE_SPREAD_RESULT_CAPTURE_FAILED {place_observation.get('error')}",flush=True)
+    except Exception as error:
+        print(f"RRT_PLACE_SPREAD_RESULT_CAPTURE_FAILED {type(error).__name__}",flush=True)
     expected = fetch_all("""SELECT DISTINCT race_number FROM rrt_runner_factor_snapshots
         WHERE meeting_id=%s AND model_version=%s""", (meeting_id,model_version))
     expected_races = {str(r["race_number"]) for r in expected if r.get("race_number") is not None}
@@ -3056,6 +3086,14 @@ async def startup_results_processor():
         WEIGHT_CORRECTION_STATE.update({"ready":False,"status":"blocked"})
         safe_message=str(error) if isinstance(error,(ValueError,RuntimeError)) else type(error).__name__
         print(f"RRT_WEIGHT_CORRECTION_BLOCKED {safe_message}", flush=True)
+    try:
+        spread_schema = await asyncio.to_thread(init_place_spread_schema)
+        PLACE_SPREAD_SCHEMA_STATE.update({"ready":bool(spread_schema.get("success")),
+            "status":"ready" if spread_schema.get("success") else "blocked"})
+        print(f"RRT_PLACE_SPREAD_SCHEMA {spread_schema}", flush=True)
+    except Exception as error:
+        PLACE_SPREAD_SCHEMA_STATE.update({"ready":False,"status":"blocked"})
+        print(f"RRT_PLACE_SPREAD_SCHEMA_BLOCKED {type(error).__name__}",flush=True)
     if AUTO_RESULTS_PROCESSOR_ENABLED:
         asyncio.create_task(_results_processor_loop())
 
@@ -3082,6 +3120,24 @@ def api_results_processor_run(
     AUTO_RESULTS_PROCESSOR_STATE["last_result"] = result
     AUTO_RESULTS_PROCESSOR_STATE["last_error"] = None if result.get("success") else result.get("message")
     return result
+
+
+# ---------------------------------------------------------------------
+# v2.24.0 internal synthetic Place-only paper simulation (read-only endpoints)
+# ---------------------------------------------------------------------
+@app.get("/api/bet-spreads/status")
+def api_place_spread_status():
+    return place_spread_report()
+
+
+@app.get("/api/bet-spreads/report")
+def api_place_spread_report():
+    return place_spread_report()
+
+
+@app.get("/api/bet-spreads/meeting")
+def api_place_spread_meeting(meeting_id: int = Query(...,gt=0)):
+    return place_spread_meeting_status(meeting_id)
 
 
 # ---------------------------------------------------------------------
@@ -3233,6 +3289,15 @@ def api_punting_form_predict(
             prediction_response.setdefault("timings", {})["snapshot_and_factor_persistence_seconds"] = round(
                 time.perf_counter() - persistence_started, 4
             )
+            # Independent, non-betting readiness capture. No allocations are
+            # exposed to the existing mobile client or prediction history.
+            if race_number == 0 and PLACE_SPREAD_CAPTURE_ENABLED:
+                try:
+                    place_capture = record_place_spread_review(prediction_response)
+                    if not place_capture.get("success"):
+                        print(f"RRT_PLACE_SPREAD_CAPTURE_FAILED {place_capture.get('error')}",flush=True)
+                except Exception as error:
+                    print(f"RRT_PLACE_SPREAD_CAPTURE_FAILED {type(error).__name__}",flush=True)
 
             postgres_history = snapshot.get("postgres_history") or {}
             factor_history = snapshot.get("factor_capture_history") or {}

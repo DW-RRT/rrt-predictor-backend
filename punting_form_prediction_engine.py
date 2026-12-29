@@ -1,6 +1,7 @@
 from typing import Any, Dict, List, Optional
 import time
 from contextvars import ContextVar
+from place_spread_engine import make_review_evidence, now_utc
 from rrt_weight_management import get_active_weight_row, engine_weights
 
 from database import fetch_all, fetch_one
@@ -1806,6 +1807,7 @@ def predict_meeting_from_punting_form(
     stage_started = time.perf_counter()
     raw_response = get_meeting_form(meeting_id=meeting_id, race_number=race_number, runs=runs)
     form_data = simplify_form_response(raw_response)
+    form_received_at = now_utc()
     timings["punting_form_meeting_form_seconds"] = round(time.perf_counter() - stage_started, 4)
 
     form_data = {
@@ -1818,11 +1820,13 @@ def predict_meeting_from_punting_form(
 
     stage_started = time.perf_counter()
     meeting_metadata = fetch_meeting_metadata(meeting_id=meeting_id)
+    metadata_received_at = now_utc()
     form_data = merge_meeting_metadata_into_form_data(form_data=form_data, meeting_metadata=meeting_metadata)
     timings["meeting_metadata_seconds"] = round(time.perf_counter() - stage_started, 4)
 
     stage_started = time.perf_counter()
     scratchings_data = fetch_scratchings_for_meeting(meeting_id=meeting_id)
+    scratchings_received_at = now_utc()
     form_data = merge_scratchings_into_form_data(form_data=form_data, scratchings_data=scratchings_data)
     timings["scratchings_seconds"] = round(time.perf_counter() - stage_started, 4)
 
@@ -1846,6 +1850,15 @@ def predict_meeting_from_punting_form(
     timings.update(result.get("timings") or {})
     timings["total_prediction_engine_seconds"] = round(time.perf_counter() - total_started, 4)
     result["timings"] = timings
+    # Internal only: the compact public response and stored legacy prediction
+    # categories do not change. Failure to capture cannot fail prediction.
+    if result.get("success") and race_number == 0:
+        try:
+            result["_place_spread_review_evidence"] = make_review_evidence(
+                form_data, meeting_metadata, form_received_at,
+                metadata_received_at, scratchings_received_at, race_number)
+        except Exception as error:
+            print(f"RRT_PLACE_SPREAD_EVIDENCE_FAILED {type(error).__name__}", flush=True)
     print(f"RRT_PREDICTION_TIMING meeting_id={meeting_id} stages={timings}", flush=True)
     return result
 

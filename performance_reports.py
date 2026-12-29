@@ -6,6 +6,7 @@ import re
 
 from database import fetch_all, fetch_one
 from rrt_weight_management import get_active_weight_row, FACTOR_KEYS
+from place_spread_store import place_spread_learning_rows
 
 from factor_analysis import get_factor_effectiveness_report, get_model_health_report, get_freshness_first_up_analysis, get_track_condition_audit
 from adaptive_weight_recommendations import get_weight_recommendations
@@ -14,11 +15,11 @@ from selection_intelligence import get_latest_selection_analysis
 from profile_cache_engine import get_historical_horse_leaderboard, get_strike_rate_leaderboard, get_profile_cache_summary
 
 
-REPORT_VERSION = "2.23.1"
+REPORT_VERSION = "2.24.0"
 ANALYTICS_VERSION = "2.23.1"
-DATABASE_SCHEMA_VERSION = "2.23.1"
+DATABASE_SCHEMA_VERSION = "2.24.0"
 MODEL_VERSION = "2.23.1"
-LEARNING_VERSION = "2.23.1"
+LEARNING_VERSION = "2.24.0"
 
 
 
@@ -2418,6 +2419,9 @@ def generate_learning_report_html() -> str:
         ]),
         '<h3>Speed Calibration Simulations</h3>',
         _html_table(['Simulation','New Weight','Overall +/-','Top Win +/-','Each Way +/-','Roughie +/-','Status'], [[i.get('simulation_name'),i.get('new_weight'),i.get('overall_improvement'),i.get('top_win_improvement'),i.get('each_way_improvement'),i.get('roughie_improvement'),i.get('status')] for i in ((report.get('speed_calibration') or {}).get('simulations') or [])[:5]]),
+        '<h2>Place Bet Spread – Synthetic Paper Simulation</h2>',
+        '<p>Synthetic Place prices use the fitted field-size and market-rank ratio curve, estimated from 12- and 18-runner fields. Exactly five highest RRT scores receive stakes. Paid places and probability distributions are assumptions. Paper simulations are not executable Place pricing or actual returns.</p>',
+        _html_table(['Metric','Value'], place_spread_learning_rows()),
         f'<h2>Safety Statement</h2><div class="note">{escape(str(report.get("safety_note")))}</div>',
         f'<div class="footer">RRT Predictor | Backend {REPORT_VERSION} | Model {MODEL_VERSION} | Database Schema {DATABASE_SCHEMA_VERSION} | Generated {escape(report.get("generated_at") or "")}</div>',
         '</body></html>'
@@ -2552,6 +2556,9 @@ def generate_learning_report_pdf_bytes() -> bytes:
         ))
     else:
         story.append(Paragraph(escape(str(no_market.get("note") or "No saved No-Market comparison available.")), styles["BodyText"]))
+    story.append(Paragraph("Place Bet Spread – Synthetic Paper Simulation", styles["RRTHeading"]))
+    story.append(p("Place only. Paper prices use the fitted field-size and market-rank ratio curve. Exactly five highest RRT scores receive stakes; paid-place terms are assumed. The probability model is provisional; all returns are synthetic and actual Place ROI is unavailable."))
+    story.append(t(["Metric","Value"],place_spread_learning_rows(),[10*cm,7*cm]))
     story.append(Paragraph("Safety Statement", styles["RRTHeading"])); story.append(Paragraph(escape(str(report.get("safety_note"))), styles["BodyText"]))
     doc.build(story); buffer.seek(0); return buffer.getvalue()
 
