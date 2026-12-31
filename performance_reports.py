@@ -6,7 +6,7 @@ import re
 
 from database import fetch_all, fetch_one
 from rrt_weight_management import get_active_weight_row, FACTOR_KEYS
-from place_spread_store import place_spread_learning_rows
+from place_spread_store import place_spread_report
 
 from factor_analysis import get_factor_effectiveness_report, get_model_health_report, get_freshness_first_up_analysis, get_track_condition_audit
 from adaptive_weight_recommendations import get_weight_recommendations
@@ -2151,7 +2151,120 @@ def _html_table(headers: List[str], rows: List[List[Any]]) -> str:
     return "<table><thead><tr>" + th + "</tr></thead><tbody>" + "".join(trs) + "</tbody></table>"
 
 
-def _html_audit_panels(dataset: Dict[str, Any], coverage: Dict[str, Any]) -> str:
+def _prediction_spread_snapshot() -> Dict[str, Any]:
+    """Read the existing paper summary once; never calculate new selections or settlements."""
+    try:
+        snapshot = place_spread_report()
+        return snapshot if isinstance(snapshot, dict) and snapshot.get("success") else {}
+    except Exception:
+        # An unavailable optional audit must not prevent generation of the Learning Report.
+        return {}
+
+
+def _prediction_spread_strategy(snapshot: Dict[str, Any]) -> Dict[str, Any]:
+    return (snapshot.get("paper_strategy_results") or {}).get("top5_place") or {}
+
+
+def _prediction_spread_count(value: Any) -> str:
+    return str(value) if value is not None else "Unavailable"
+
+
+def _prediction_spread_pct(value: Any, signed: bool = False) -> str:
+    if value is None:
+        return "Unavailable"
+    return f"{float(value):+.2f}%" if signed else f"{float(value):.2f}%"
+
+
+def _prediction_spread_money(value: Any, signed: bool = False) -> str:
+    if value is None:
+        return "Unavailable"
+    amount = float(value)
+    prefix = ("-" if amount < 0 else "+" if signed and amount > 0 else "")
+    return f"{prefix}${abs(amount):,.2f}"
+
+
+def _prediction_spread_profitable_rate(strategy: Dict[str, Any]) -> Any:
+    profitable = strategy.get("profitable_settled_paper_simulations")
+    settled = strategy.get("settled_paper_simulations")
+    if profitable is None or not settled:
+        return None
+    return 100.0 * profitable / settled
+
+
+def _prediction_spread_audit_items(snapshot: Dict[str, Any]) -> List[Any]:
+    strategy = _prediction_spread_strategy(snapshot)
+    selected = strategy.get("selected_meetings")
+    settled = strategy.get("settled_paper_simulations")
+    return [
+        ("Profitable race rate", _prediction_spread_pct(_prediction_spread_profitable_rate(strategy))),
+        ("Estimated settled ROI", _prediction_spread_pct(strategy.get("estimated_settled_roi_percent"), signed=True)),
+        ("Settlement coverage", f"{settled} / {selected}" if settled is not None and selected is not None else "Unavailable"),
+        ("Unresolved races", _prediction_spread_count(strategy.get("unresolved_paper_simulations"))),
+    ]
+
+
+def _prediction_spread_audit_note(snapshot: Dict[str, Any]) -> str:
+    strategy = _prediction_spread_strategy(snapshot)
+    settled = strategy.get("settled_paper_simulations")
+    profitable = strategy.get("profitable_settled_paper_simulations")
+    if not snapshot or not strategy:
+        evidence = "Paper performance data unavailable."
+    elif not settled:
+        evidence = "No settled paper races yet; profitable race rate and settled ROI are unavailable."
+    else:
+        evidence = f"{_prediction_spread_count(profitable)} of {settled} settled races produced a positive simulated net return."
+    return (
+        f"{evidence} Synthetic prices and assumed paid places; actual ROI is not verified. "
+        "Prediction Spread is excluded from Overall Accuracy."
+    )
+
+
+def _prediction_spread_method_rows(snapshot: Dict[str, Any]) -> List[List[Any]]:
+    return [
+        ["Market / mode", "Place only / synthetic paper simulation"],
+        ["Base total race stake", _prediction_spread_money(snapshot.get("base_race_stake_dollars"))],
+        ["Synthetic price assumption", "Field-size power curve: 12 runners 40%–15%; 18 runners 52%–8%; $1.01 floor"],
+        ["Out-of-range field sizes", "Nearest anchor endpoints held; not empirically validated"],
+        ["Assumed paid places", "8+ runners: top 3; smaller fields: no selection"],
+        ["Selection rule", "Exactly five highest RRT prediction scores; $1 minimum each"],
+        ["Place probability model", "Provisional sequential score model; not Place-calibrated"],
+        ["Verified Place prices / settlement", "Unavailable / unavailable"],
+        ["First review captures", _prediction_spread_count(snapshot.get("reviews"))],
+        ["Whole-meeting captures discarded (missing input price)", _prediction_spread_count(snapshot.get("discarded_missing_win_input_pricing"))],
+        ["Complete field + scheduled timing checks passed", _prediction_spread_count(snapshot.get("fields_timing_valid"))],
+        ["Reviews with paper selections", _prediction_spread_count(snapshot.get("reviews_with_paper_selections"))],
+        ["Reviews with finish observations", _prediction_spread_count(snapshot.get("reviews_with_finish_observations"))],
+    ]
+
+
+def _prediction_spread_performance_rows(snapshot: Dict[str, Any]) -> List[List[Any]]:
+    strategy = _prediction_spread_strategy(snapshot)
+    rows = [
+        ["Races selected (one per qualifying meeting)", _prediction_spread_count(strategy.get("selected_meetings"))],
+        ["Settled paper races", _prediction_spread_count(strategy.get("settled_paper_simulations"))],
+        ["Unresolved paper races", _prediction_spread_count(strategy.get("unresolved_paper_simulations"))],
+        ["Profitable settled paper races", _prediction_spread_count(strategy.get("profitable_settled_paper_simulations"))],
+        ["Profitable race rate (settled only)", _prediction_spread_pct(_prediction_spread_profitable_rate(strategy))],
+        ["Distinct settled dates", _prediction_spread_count(strategy.get("distinct_settled_dates"))],
+        ["Total simulated selected stake", _prediction_spread_money(strategy.get("selected_stake_dollars"))],
+        ["Settled stake", _prediction_spread_money(strategy.get("settled_stake_dollars"))],
+        ["Estimated settled return", _prediction_spread_money(strategy.get("estimated_settled_return_dollars"))],
+        ["Estimated settled net profit / loss", _prediction_spread_money(strategy.get("estimated_settled_net_dollars"), signed=True)],
+        ["Estimated settled ROI", _prediction_spread_pct(strategy.get("estimated_settled_roi_percent"), signed=True)],
+        ["Stressed estimated settled ROI", _prediction_spread_pct(strategy.get("stressed_estimated_settled_roi_percent"), signed=True)],
+        ["Conservative ROI (unresolved assumed zero return)", _prediction_spread_pct(strategy.get("all_selected_zero_return_for_unresolved_roi_lower_bound_percent"), signed=True)],
+        ["Verified real betting ROI", "Not available"],
+    ]
+    reasons = strategy.get("unresolved_reasons") or {}
+    if reasons:
+        rows.append(["Unresolved reasons", "; ".join(
+            f"{reason.replace('_', ' ')}: {count}" for reason, count in sorted(reasons.items())
+        )])
+    return rows
+
+
+def _html_audit_panels(dataset: Dict[str, Any], coverage: Dict[str, Any], prediction_spread: Optional[Dict[str, Any]] = None) -> str:
+    prediction_spread = prediction_spread or {}
     performance = [
         ("Overall", _pct(dataset.get("avg_overall_accuracy"))),
         ("Top Win", _pct(dataset.get("avg_top_win_strike_rate"))),
@@ -2175,6 +2288,9 @@ def _html_audit_panels(dataset: Dict[str, Any], coverage: Dict[str, Any]) -> str
     return (
         '<div class="audit-wrap">'
         + panel("Prediction Performance", performance, "performance", _performance_population_note(dataset))
+        + panel("RRT Prediction Spread – Place (Paper Simulation)",
+                _prediction_spread_audit_items(prediction_spread), "spread",
+                _prediction_spread_audit_note(prediction_spread))
         + panel("Dataset Coverage", _dataset_coverage_items(coverage), "coverage", _dataset_coverage_note(coverage))
         + '</div>'
     )
@@ -2309,6 +2425,7 @@ def generate_learning_report_html() -> str:
     report = get_learning_recommendations()
     if not report.get("success"):
         return "<html><body><h1>RRT Predictor Learning Report</h1><pre>" + escape(str(report)) + "</pre></body></html>"
+    prediction_spread = _prediction_spread_snapshot()
     dataset = report.get("dataset") or {}
     status = report.get("learning_status") or {}
     h2h = report.get("head_to_head") or {}
@@ -2327,12 +2444,12 @@ def generate_learning_report_html() -> str:
         return f'<div class="card"><div class="label">{escape(label)}</div><div class="value">{escape(str(value))}</div></div>'
     html = [
         '<!doctype html><html><head><meta charset="utf-8"><title>RRT Predictor Learning Report</title>',
-        '<style>body{font-family:Arial,Helvetica,sans-serif;margin:32px;color:#1f2933}h1,h2{color:#0f2f57}h2{border-bottom:2px solid #0f2f57;padding-bottom:6px;margin-top:30px}.subtitle{color:#52606d}.badge{display:inline-block;padding:8px 14px;border-radius:6px;background:#e3fcec;color:#014d40;font-weight:bold;margin-right:8px}.warning{background:#fffbea;color:#8d2b0b}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0}.card{border:1px solid #d9e2ec;border-radius:8px;padding:14px;background:#f8fafc}.label{color:#627d98;font-size:12px;text-transform:uppercase}.value{font-size:22px;font-weight:bold;color:#102a43}table{width:100%;border-collapse:collapse;margin:14px 0 22px 0;font-size:13px}th{background:#0f2f57;color:white;text-align:left;padding:8px}td{border:1px solid #d9e2ec;padding:8px;vertical-align:top}tr:nth-child(even){background:#f8fafc}.note{background:#f0f4f8;border-left:5px solid #0f2f57;padding:12px 14px;margin-top:20px}.audit-wrap{display:grid;grid-template-columns:1fr;gap:12px;margin:14px 0 20px}.audit-panel{border:1px solid #d9e2ec;border-radius:8px;padding:12px;background:#f8fafc}.audit-panel h3{margin:0 0 10px;color:#0f2f57}.audit-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.audit-note{color:#52606d;font-size:11px;line-height:1.35;margin:8px 0 0}.audit-card{border-radius:6px;padding:10px;border:1px solid #cbd5e1}.audit-card.coverage{background:#eaf2ff}.audit-card.performance{background:#edf9f0}.audit-label{font-size:11px;color:#52606d;text-transform:uppercase}.audit-value{font-size:19px;font-weight:bold;color:#102a43;margin-top:3px}.depth-table td.num{text-align:right}.depth-table tr.depth1{background:#f4f6f8}.depth-table tr.depth2{background:#edf4fb}.depth-table tr.depth3{background:#dff3e4}.depth-table tr.depth4{background:#fff4d6}.depth-table tr.depth5{background:#fde8e8}.depth-note{background:#eef6ff;border-left:5px solid #2474b5;padding:11px 13px;margin:-8px 0 20px}.footer{margin-top:40px;font-size:12px;color:#627d98;border-top:1px solid #d9e2ec;padding-top:12px}@media screen and (max-width:650px){.audit-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media print{.no-print{display:none}table{page-break-inside:avoid}.audit-wrap{grid-template-columns:1fr;gap:8px}.audit-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}.audit-panel{padding:8px;break-inside:avoid}.audit-panel h3{margin-bottom:6px}.audit-card{padding:6px}.audit-value{font-size:17px}.audit-note{font-size:10px;margin-top:5px}}</style></head><body>',
+        '<style>body{font-family:Arial,Helvetica,sans-serif;margin:32px;color:#1f2933}h1,h2{color:#0f2f57}h2{border-bottom:2px solid #0f2f57;padding-bottom:6px;margin-top:30px}.subtitle{color:#52606d}.badge{display:inline-block;padding:8px 14px;border-radius:6px;background:#e3fcec;color:#014d40;font-weight:bold;margin-right:8px}.warning{background:#fffbea;color:#8d2b0b}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0}.card{border:1px solid #d9e2ec;border-radius:8px;padding:14px;background:#f8fafc}.label{color:#627d98;font-size:12px;text-transform:uppercase}.value{font-size:22px;font-weight:bold;color:#102a43}table{width:100%;border-collapse:collapse;margin:14px 0 22px 0;font-size:13px}th{background:#0f2f57;color:white;text-align:left;padding:8px}td{border:1px solid #d9e2ec;padding:8px;vertical-align:top}tr:nth-child(even){background:#f8fafc}.note{background:#f0f4f8;border-left:5px solid #0f2f57;padding:12px 14px;margin-top:20px}.audit-wrap{display:grid;grid-template-columns:1fr;gap:12px;margin:14px 0 20px}.audit-panel{border:1px solid #d9e2ec;border-radius:8px;padding:12px;background:#f8fafc}.audit-panel h3{margin:0 0 10px;color:#0f2f57}.audit-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.audit-note{color:#52606d;font-size:11px;line-height:1.35;margin:8px 0 0}.audit-card{border-radius:6px;padding:10px;border:1px solid #cbd5e1}.audit-card.coverage{background:#eaf2ff}.audit-card.performance{background:#edf9f0}.audit-card.spread{background:#fff4d6}.audit-label{font-size:11px;color:#52606d;text-transform:uppercase}.audit-value{font-size:19px;font-weight:bold;color:#102a43;margin-top:3px}.depth-table td.num{text-align:right}.depth-table tr.depth1{background:#f4f6f8}.depth-table tr.depth2{background:#edf4fb}.depth-table tr.depth3{background:#dff3e4}.depth-table tr.depth4{background:#fff4d6}.depth-table tr.depth5{background:#fde8e8}.depth-note{background:#eef6ff;border-left:5px solid #2474b5;padding:11px 13px;margin:-8px 0 20px}.footer{margin-top:40px;font-size:12px;color:#627d98;border-top:1px solid #d9e2ec;padding-top:12px}@media screen and (max-width:650px){.audit-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media print{.no-print{display:none}table{page-break-inside:avoid}.audit-wrap{grid-template-columns:1fr;gap:8px}.audit-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}.audit-panel{padding:8px;break-inside:avoid}.audit-panel h3{margin-bottom:6px}.audit-card{padding:6px}.audit-value{font-size:17px}.audit-note{font-size:10px;margin-top:5px}}</style></head><body>',
         '<div class="no-print"><button onclick="window.print()">Print / Save as PDF</button></div>',
         f'<h1>RRT Predictor Learning Report</h1><p class="subtitle">Version {LEARNING_VERSION} | Generated {escape(report.get("generated_at") or "")}</p>',
         f'<span class="badge">{ready}</span><span class="badge">Confidence: {escape(str(status.get("confidence")))}</span><span class="badge warning">Adaptive Control: {escape(str(report.get("promotion_mode") or "unknown").upper())} | Automatic Weight Changes: {"ENABLED" if report.get("automatic_weight_changes_enabled") else "DISABLED"}</span>',
         '<h2>Dataset Audit</h2>',
-        _html_audit_panels(dataset, report.get("dataset_coverage") or {}),
+        _html_audit_panels(dataset, report.get("dataset_coverage") or {}, prediction_spread),
         '<h2>Selection Intelligence</h2>',
         '<div class="note">Selection Intelligence v2.23.1 analyses completed native full-field races across Top 1 to Top 5 selection depth. Top 3 is the retail-focus comparison; Top 4 and Top 5 show the additional winner coverage gained by broadening the displayed selections. Analysis remains evidence-only and does not change production prediction logic.</div>',
         _html_selection_depth(selection_summary),
@@ -2419,9 +2536,13 @@ def generate_learning_report_html() -> str:
         ]),
         '<h3>Speed Calibration Simulations</h3>',
         _html_table(['Simulation','New Weight','Overall +/-','Top Win +/-','Each Way +/-','Roughie +/-','Status'], [[i.get('simulation_name'),i.get('new_weight'),i.get('overall_improvement'),i.get('top_win_improvement'),i.get('each_way_improvement'),i.get('roughie_improvement'),i.get('status')] for i in ((report.get('speed_calibration') or {}).get('simulations') or [])[:5]]),
-        '<h2>Place Bet Spread – Synthetic Paper Simulation</h2>',
+        '<h2>RRT Prediction Spread – Place (Paper Simulation)</h2>',
         '<p>Synthetic Place prices use the fitted field-size and market-rank ratio curve, estimated from 12- and 18-runner fields. Exactly five highest RRT scores receive stakes. Paid places and probability distributions are assumptions. Paper simulations are not executable Place pricing or actual returns.</p>',
-        _html_table(['Metric','Value'], place_spread_learning_rows()),
+        '<h3>Method and capture coverage</h3>',
+        _html_table(['Metric','Value'], _prediction_spread_method_rows(prediction_spread)),
+        '<h3>Top 5 Place – paper performance</h3>',
+        _html_table(['Metric','Value'], _prediction_spread_performance_rows(prediction_spread)),
+        f'<p class="audit-note">{escape(_prediction_spread_audit_note(prediction_spread))}</p>',
         f'<h2>Safety Statement</h2><div class="note">{escape(str(report.get("safety_note")))}</div>',
         f'<div class="footer">RRT Predictor | Backend {REPORT_VERSION} | Model {MODEL_VERSION} | Database Schema {DATABASE_SCHEMA_VERSION} | Generated {escape(report.get("generated_at") or "")}</div>',
         '</body></html>'
@@ -2455,6 +2576,7 @@ def generate_learning_report_pdf_bytes() -> bytes:
     if not report.get("success"):
         story += [Paragraph("RRT Predictor Learning Report", styles["RRTTitle"]), p(report)]
         doc.build(story); buffer.seek(0); return buffer.getvalue()
+    prediction_spread = _prediction_spread_snapshot()
     dataset = report.get("dataset") or {}; status = report.get("learning_status") or {}; h2h = report.get("head_to_head") or {}; tracks = report.get("track_sets") or {}; dates = report.get("date_sets") or {}
     story.append(Paragraph("RRT Predictor Learning Report", styles["RRTTitle"]))
     story.append(Paragraph(f"Version {LEARNING_VERSION} | Generated {report.get('generated_at')}", styles["BodyText"]))
@@ -2478,6 +2600,9 @@ def generate_learning_report_pdf_bytes() -> bytes:
         ["Database schema",DATABASE_SCHEMA_VERSION],
         ["Prediction model",MODEL_VERSION]
     ], [7*cm,9*cm]))
+    story.append(Paragraph("RRT Prediction Spread – Place (Paper Simulation)", styles["RRTHeading"]))
+    story.append(t(["Metric", "Value"], _prediction_spread_audit_items(prediction_spread), [7*cm,9*cm]))
+    story.append(p(_prediction_spread_audit_note(prediction_spread)))
     coverage = report.get("dataset_coverage") or {}
     story.append(Paragraph("Dataset Coverage — Completed Runner Factors", styles["RRTHeading"]))
     story.append(t(["Metric", "Value"], _dataset_coverage_items(coverage), [7*cm,9*cm]))
@@ -2556,9 +2681,13 @@ def generate_learning_report_pdf_bytes() -> bytes:
         ))
     else:
         story.append(Paragraph(escape(str(no_market.get("note") or "No saved No-Market comparison available.")), styles["BodyText"]))
-    story.append(Paragraph("Place Bet Spread – Synthetic Paper Simulation", styles["RRTHeading"]))
+    story.append(Paragraph("RRT Prediction Spread – Place (Paper Simulation)", styles["RRTHeading"]))
     story.append(p("Place only. Paper prices use the fitted field-size and market-rank ratio curve. Exactly five highest RRT scores receive stakes; paid-place terms are assumed. The probability model is provisional; all returns are synthetic and actual Place ROI is unavailable."))
-    story.append(t(["Metric","Value"],place_spread_learning_rows(),[10*cm,7*cm]))
+    story.append(Paragraph("Method and capture coverage", styles["Heading3"]))
+    story.append(t(["Metric","Value"], _prediction_spread_method_rows(prediction_spread), [10*cm,7*cm]))
+    story.append(Paragraph("Top 5 Place – paper performance", styles["Heading3"]))
+    story.append(t(["Metric","Value"], _prediction_spread_performance_rows(prediction_spread), [10*cm,7*cm]))
+    story.append(p(_prediction_spread_audit_note(prediction_spread)))
     story.append(Paragraph("Safety Statement", styles["RRTHeading"])); story.append(Paragraph(escape(str(report.get("safety_note"))), styles["BodyText"]))
     doc.build(story); buffer.seek(0); return buffer.getvalue()
 
