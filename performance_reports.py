@@ -2214,7 +2214,7 @@ def _prediction_spread_audit_note(snapshot: Dict[str, Any]) -> str:
     else:
         evidence = f"{_prediction_spread_count(profitable)} of {settled} settled races produced a positive simulated net return."
     return (
-        f"{evidence} Synthetic prices and assumed paid places; actual ROI is not verified. "
+        f"Paper simulation only. {evidence} Synthetic prices and assumed paid places; actual ROI is not verified. "
         "Prediction Spread is excluded from Overall Accuracy."
     )
 
@@ -2288,7 +2288,7 @@ def _html_audit_panels(dataset: Dict[str, Any], coverage: Dict[str, Any], predic
     return (
         '<div class="audit-wrap">'
         + panel("Prediction Performance", performance, "performance", _performance_population_note(dataset))
-        + panel("RRT Prediction Spread – Place (Paper Simulation)",
+        + panel("Prediction Spread Performance - Best Race per meeting (Place selections only)",
                 _prediction_spread_audit_items(prediction_spread), "spread",
                 _prediction_spread_audit_note(prediction_spread))
         + panel("Dataset Coverage", _dataset_coverage_items(coverage), "coverage", _dataset_coverage_note(coverage))
@@ -2536,7 +2536,7 @@ def generate_learning_report_html() -> str:
         ]),
         '<h3>Speed Calibration Simulations</h3>',
         _html_table(['Simulation','New Weight','Overall +/-','Top Win +/-','Each Way +/-','Roughie +/-','Status'], [[i.get('simulation_name'),i.get('new_weight'),i.get('overall_improvement'),i.get('top_win_improvement'),i.get('each_way_improvement'),i.get('roughie_improvement'),i.get('status')] for i in ((report.get('speed_calibration') or {}).get('simulations') or [])[:5]]),
-        '<h2>RRT Prediction Spread – Place (Paper Simulation)</h2>',
+        '<h2>Prediction Spread Performance - Best Race per meeting (Place selections only)</h2>',
         '<p>Synthetic Place prices use the fitted field-size and market-rank ratio curve, estimated from 12- and 18-runner fields. Exactly five highest RRT scores receive stakes. Paid places and probability distributions are assumptions. Paper simulations are not executable Place pricing or actual returns.</p>',
         '<h3>Method and capture coverage</h3>',
         _html_table(['Metric','Value'], _prediction_spread_method_rows(prediction_spread)),
@@ -2600,7 +2600,7 @@ def generate_learning_report_pdf_bytes() -> bytes:
         ["Database schema",DATABASE_SCHEMA_VERSION],
         ["Prediction model",MODEL_VERSION]
     ], [7*cm,9*cm]))
-    story.append(Paragraph("RRT Prediction Spread – Place (Paper Simulation)", styles["RRTHeading"]))
+    story.append(Paragraph("Prediction Spread Performance - Best Race per meeting (Place selections only)", styles["RRTHeading"]))
     story.append(t(["Metric", "Value"], _prediction_spread_audit_items(prediction_spread), [7*cm,9*cm]))
     story.append(p(_prediction_spread_audit_note(prediction_spread)))
     coverage = report.get("dataset_coverage") or {}
@@ -2681,7 +2681,7 @@ def generate_learning_report_pdf_bytes() -> bytes:
         ))
     else:
         story.append(Paragraph(escape(str(no_market.get("note") or "No saved No-Market comparison available.")), styles["BodyText"]))
-    story.append(Paragraph("RRT Prediction Spread – Place (Paper Simulation)", styles["RRTHeading"]))
+    story.append(Paragraph("Prediction Spread Performance - Best Race per meeting (Place selections only)", styles["RRTHeading"]))
     story.append(p("Place only. Paper prices use the fitted field-size and market-rank ratio curve. Exactly five highest RRT scores receive stakes; paid-place terms are assumed. The probability model is provisional; all returns are synthetic and actual Place ROI is unavailable."))
     story.append(Paragraph("Method and capture coverage", styles["Heading3"]))
     story.append(t(["Metric","Value"], _prediction_spread_method_rows(prediction_spread), [10*cm,7*cm]))
