@@ -259,9 +259,11 @@ def get_freshness_first_up_analysis() -> Dict[str, Any]:
                     updated_at DESC NULLS LAST,
                     created_at DESC NULLS LAST
             ),
-            prior AS (
+            -- Evaluate the historical lookup once per distinct completed runner.
+            prior AS MATERIALIZED (
                 SELECT
-                    c.*,
+                    c.meeting_date,
+                    c.actual_position,
                     CASE
                         WHEN c.runner_id IS NOT NULL THEN (
                             SELECT MAX(h.run_date)
