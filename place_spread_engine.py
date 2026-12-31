@@ -23,6 +23,7 @@ SOURCE_STATUS = "blocked_no_verified_place_market_source"
 CALIBRATION_STATUS = "provisional_place_order_model_not_place_calibrated"
 PAPER_SCENARIO_VERSION = "synthetic-place-fieldsize-power-top5-v1"
 PAPER_PROBABILITY_VERSION = "D-softmax-sequential-1.016009563391869"
+PAPER_FIELD_ELIGIBILITY_POLICY = "exclude_unconfirmed_emergency_races_v1"
 PAPER_SCALE = 1.016009563391869
 PAPER_WEIGHT_SET = "2.23.1-config-d"
 PAPER_MODEL_VERSION = "2.23.1"
@@ -208,6 +209,16 @@ def build_review(prediction: Dict[str,Any], reviewed_at=None):
         problems.append("capture_runner_count_mismatch")
     for k,rs in sorted(rmap.items(),key=lambda x:(x[0][1] or 0,x[0][0] or 0)):
         fr=f.get(k,{})
+        # An unscratched emergency may or may not be accepted into the
+        # starting field. The available provider fields cannot establish
+        # that decision prospectively. Keep the native ranking unchanged,
+        # preserve the source evidence, and exclude only this race from
+        # paper spread eligibility. A confirmed scratching is not ambiguous.
+        unconfirmed_emergencies=[{"runner_id":x.get("runner_id"),
+                                  "tab_number":x.get("tab_number"),
+                                  "horse_name":x.get("horse_name")}
+                                 for x in fr.get("runners") or []
+                                 if x.get("emergency") is True and x.get("scratched") is not True]
         try:
             all_form=_unique_map(fr.get("runners") or [],lambda r:r.get("runner_id"))
             nontab=set()
@@ -249,6 +260,9 @@ def build_review(prediction: Dict[str,Any], reviewed_at=None):
         races.append({"race_id":k[0],"race_number":k[1],
                       "scheduled_start_utc":starts[k].isoformat() if k in starts else None,
                       "paid_places":None,"place_market_id":None,
+                      "unconfirmed_emergency_runners":unconfirmed_emergencies,
+                      "paper_field_eligibility_status":("excluded_unconfirmed_emergency_field"
+                          if unconfirmed_emergencies else "no_unconfirmed_emergencies"),
                       "runners":[{"runner_id":positive_int(x.get("runner_id")),
                                   "tab_number":positive_int(x.get("tab_number")),
                                   "horse_name":str(x.get("runner") or x.get("horse_name") or ""),
@@ -277,6 +291,9 @@ def build_review(prediction: Dict[str,Any], reviewed_at=None):
         "first_scheduled_start_utc":earliest.isoformat() if earliest else None,
         "source_evidence":evidence,"review_field_and_timing_valid":not problems,
         "review_validation_issues":problems,"races":races,
+        "paper_field_eligibility_policy":PAPER_FIELD_ELIGIBILITY_POLICY,
+        "paper_emergency_excluded_race_numbers":[r["race_number"] for r in races
+                                                  if r["unconfirmed_emergency_runners"]],
         "place_quote_source":None,"place_quote_status":SOURCE_STATUS,
         "place_probability_status":CALIBRATION_STATUS,"base_stake_cents":BASE_STAKE_CENTS,
         "pricing_scenario":PAPER_SCENARIO_VERSION,"probability_scenario":PAPER_PROBABILITY_VERSION,
@@ -448,6 +465,9 @@ class PaperJointEvaluator:
 
 
 def paper_race_options(race):
+    if race.get("unconfirmed_emergency_runners"):
+        race["paper_status"]="excluded_unconfirmed_emergency_field"
+        return []
     runners=race["runners"]
     ids=[r.get("runner_id") for r in runners]
     places=assumed_paid_places(len(runners))
@@ -515,9 +535,15 @@ def apply_paper_place_scenario(review):
                 if name not in candidates or key>candidates[name][0]:
                     candidates[name]=(key,item)
         review["selections"]=[candidates[name][1] for name in STRATEGIES if name in candidates]
+        excluded=review.get("paper_emergency_excluded_race_numbers") or []
+        for item in review["selections"]:
+            item["paper_field_eligibility_policy"]=PAPER_FIELD_ELIGIBILITY_POLICY
         if review["selections"]:
             review["status"]="paper_simulated_selection"
-            review["reason"]="synthetic_place_only"
+            review["reason"]=("synthetic_place_only_emergency_races_excluded"
+                              if excluded else "synthetic_place_only")
+        elif excluded and len(excluded)==len(review["races"]):
+            review["reason"]="no_qualifying_race_unconfirmed_emergency_fields"
         else:
             review["reason"]="no_positive_stressed_paper_candidate"
     except Exception:
